@@ -13,6 +13,7 @@ use crate::count::{
 };
 use crate::engines::EngineScanner;
 use crate::{is_ignored_dir_name, EngineConfidence, ScanError, ScanOptions, ScanResult, ScanStatus};
+use flate2::read::{DeflateDecoder, ZlibDecoder};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -160,17 +161,64 @@ impl EngineScanner for UnityScanner {
             }
         }
 
-        // 4. Check `UnityFS` bundles (including streaming Addressables under `StreamingAssets`)
-        //    and `SerializedFile` `.assets` for unencrypted story `TextAsset` (`classID = 49`)
+        // 4. Check `UnityFS` bundles (including streaming Addressables under `StreamingAssets`),
+        //    PS Vita `archive.psarc` containers, and `SerializedFile` `.assets` for unencrypted
+        //    story `TextAsset` (`classID = 49`)
         if counter.total_chars_no_punct == 0 {
+            let mut psarc_candidates = Vec::new();
+            let top_psarc = game_dir.join("archive.psarc");
+            if top_psarc.is_file() {
+                psarc_candidates.push(top_psarc);
+            } else if let Some(parent) = data_dir.parent() {
+                let sibling = parent.join("archive.psarc");
+                if sibling.is_file() {
+                    psarc_candidates.push(sibling);
+                }
+            }
+            for psarc_path in &psarc_candidates {
+                let text_assets = extract_text_assets_from_psarc_file(psarc_path);
+                let mut valid_assets = 0usize;
+                for (asset_name, content) in text_assets {
+                    if let Some(sheet_lines) = extract_unity_sheet_json_dialogue(&content) {
+                        if !sheet_lines.is_empty() {
+                            for line in sheet_lines {
+                                counter.push_line(&line);
+                            }
+                            valid_assets += 1;
+                            files_scanned += 1;
+                            continue;
+                        }
+                    }
+                    if !is_story_text_asset(&asset_name, &content) {
+                        continue;
+                    }
+                    let mut hits = 0usize;
+                    for line in content.lines() {
+                        let cleaned = clean_unity_text_line(line);
+                        if !cleaned.is_empty() {
+                            counter.push_line(&cleaned);
+                            hits += 1;
+                        }
+                    }
+                    if hits >= 3 {
+                        valid_assets += 1;
+                        files_scanned += 1;
+                    }
+                }
+                if valid_assets > 0 {
+                    let rel = psarc_path
+                        .strip_prefix(game_dir)
+                        .unwrap_or(psarc_path)
+                        .to_string_lossy()
+                        .into_owned();
+                    notes.push(format!("{rel}: {valid_assets} story TextAsset entries"));
+                }
+            }
+
             let mut asset_candidates = Vec::new();
             for name in &["resources.assets", "data.unity3d"] {
                 let p = data_dir.join(name);
-                if p.is_file()
-                    && std::fs::metadata(&p)
-                        .map(|m| m.len() <= MAX_UNITY_FILE_BYTES)
-                        .unwrap_or(false)
-                {
+                if p.is_file() {
                     asset_candidates.push(p);
                 }
             }
@@ -198,13 +246,20 @@ impl EngineScanner for UnityScanner {
                 let text_assets = if is_unityfs_file(p) {
                     extract_text_assets_from_unityfs_file(p)
                 } else {
-                    let Ok(raw) = std::fs::read(p) else {
-                        continue;
-                    };
-                    extract_text_assets_from_serialized_file(&raw)
+                    extract_text_assets_from_serialized_file_streaming(p)
                 };
                 let mut valid_assets = 0usize;
                 for (asset_name, content) in text_assets {
+                    if let Some(sheet_lines) = extract_unity_sheet_json_dialogue(&content) {
+                        if !sheet_lines.is_empty() {
+                            for line in sheet_lines {
+                                counter.push_line(&line);
+                            }
+                            valid_assets += 1;
+                            files_scanned += 1;
+                            continue;
+                        }
+                    }
                     if !is_story_text_asset(&asset_name, &content) {
                         continue;
                     }
@@ -279,6 +334,11 @@ impl EngineScanner for UnityScanner {
 }
 
 fn find_unity_data_dir(game_dir: &Path) -> Option<PathBuf> {
+    if crate::engines::psvita::is_psvita_app_dir(game_dir)
+        && crate::engines::psvita::is_psvita_unity_layout(game_dir)
+    {
+        return Some(game_dir.join("Media"));
+    }
     for entry in WalkDir::new(game_dir)
         .max_depth(2)
         .into_iter()
@@ -1530,4 +1590,604 @@ fn is_story_text_asset(name: &str, content: &str) -> bool {
     // Must contain substantial CJK story text
     let cjk_cnt = content.chars().filter(|&c| is_cjk(c)).count();
     cjk_cnt >= 30
+}
+
+// ---------------------------------------------------------------------------
+// Unity Tabular Scenario Sheet JSON (`{"Sheets": [{"Data": [[cmd, ...]]}]}`)
+// ---------------------------------------------------------------------------
+
+/// Extract dialogue and choice lines from Unity Excel-to-JSON scenario sheet `TextAsset`s
+/// (`{"Sheets": [{"Name": ..., "Data": [[command, ...], ...]}]}`).
+///
+/// Returns `Some(lines)` when the JSON matches the `Sheets`/`Data` tabular schema (even if
+/// a non-dialogue config sheet produces zero dialogue lines, preventing config tables from
+/// falling through to generic heuristics); returns `None` for unrelated JSON.
+pub fn extract_unity_sheet_json_dialogue(content: &str) -> Option<Vec<String>> {
+    let trimmed = content.trim_start();
+    if !trimmed.starts_with('{') || !trimmed.contains("\"Sheets\"") {
+        return None;
+    }
+    let root: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let sheets = root.get("Sheets")?.as_array()?;
+    let mut out = Vec::new();
+
+    for sheet in sheets {
+        let Some(rows) = sheet.get("Data").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let is_scenario_sheet = rows.iter().any(|r| {
+            r.as_array()
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .is_some_and(|cmd| {
+                    matches!(
+                        cmd,
+                        "Conversation"
+                            | "Talk"
+                            | "Message"
+                            | "Narration"
+                            | "Selection"
+                            | "LimitedSelection"
+                            | "Choice"
+                    )
+                })
+        });
+        if !is_scenario_sheet {
+            continue;
+        }
+
+        let mut sheet_lines = Vec::new();
+        let mut total_conv_rows = 0usize;
+        let mut debug_label_rows = 0usize;
+
+        for row in rows {
+            let Some(cols) = row.as_array() else {
+                continue;
+            };
+            let Some(cmd) = cols.first().and_then(|v| v.as_str()) else {
+                continue;
+            };
+            match cmd {
+                "Conversation" | "Talk" | "Message" | "Narration" => {
+                    let raw_text = cols
+                        .get(6)
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            cols.iter()
+                                .skip(1)
+                                .rev()
+                                .filter_map(|v| v.as_str())
+                                .find(|s| {
+                                    let t = s.trim();
+                                    !t.is_empty() && t.chars().any(is_cjk)
+                                })
+                        });
+                    if let Some(raw) = raw_text {
+                        let cleaned = clean_unity_text_line(raw);
+                        if !cleaned.is_empty() {
+                            total_conv_rows += 1;
+                            if is_debug_or_pose_test_label(&cleaned) {
+                                debug_label_rows += 1;
+                            } else {
+                                sheet_lines.push(cleaned);
+                            }
+                        }
+                    }
+                }
+                "Selection" | "LimitedSelection" | "Choice" => {
+                    for ci in [1usize, 2usize] {
+                        if let Some(raw) = cols.get(ci).and_then(|v| v.as_str()) {
+                            let cleaned = clean_unity_text_line(raw);
+                            if !cleaned.is_empty() && !is_debug_or_pose_test_label(&cleaned) {
+                                sheet_lines.push(cleaned);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Skip developer QA/pose-test sheets where the majority of rows are underscore-joined labels
+        if total_conv_rows > 0 && debug_label_rows * 2 >= total_conv_rows {
+            continue;
+        }
+        out.extend(sheet_lines);
+    }
+
+    Some(out)
+}
+
+fn is_debug_or_pose_test_label(s: &str) -> bool {
+    if !s.contains('_') {
+        return false;
+    }
+    let has_sentence_punct = s.chars().any(|c| {
+        matches!(
+            c,
+            '。' | '、' | '，' | '！' | '？' | '…' | '「' | '」' | '『' | '』' | '（' | '）'
+        )
+    });
+    !has_sentence_punct && s.chars().any(|c| c.is_ascii_digit())
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust Streaming Sony PSARC (`PSAR`) + Streaming SerializedFile Reader
+// ---------------------------------------------------------------------------
+
+struct PsarcEntryMeta {
+    block_idx: usize,
+    uncomp_size: u64,
+    offset: u64,
+}
+
+struct PsarcEntryStream<'a, R: Read + Seek> {
+    reader: &'a mut R,
+    block_size: u64,
+    uncomp_size: u64,
+    block_offsets: Vec<(u64, u32)>,
+    cache_block: Option<(usize, Vec<u8>)>,
+}
+
+impl<'a, R: Read + Seek> PsarcEntryStream<'a, R> {
+    fn new(
+        reader: &'a mut R,
+        block_size: u64,
+        meta: &PsarcEntryMeta,
+        zsizes: &[u32],
+    ) -> Option<Self> {
+        let nblocks = if meta.uncomp_size == 0 {
+            0
+        } else {
+            meta.uncomp_size.div_ceil(block_size) as usize
+        };
+        if meta.block_idx.checked_add(nblocks)? > zsizes.len() {
+            return None;
+        }
+        let mut block_offsets = Vec::with_capacity(nblocks);
+        let mut cur = meta.offset;
+        for &zs in &zsizes[meta.block_idx..meta.block_idx + nblocks] {
+            block_offsets.push((cur, zs));
+            cur = cur.checked_add(if zs == 0 { block_size } else { zs as u64 })?;
+        }
+        Some(Self {
+            reader,
+            block_size,
+            uncomp_size: meta.uncomp_size,
+            block_offsets,
+            cache_block: None,
+        })
+    }
+
+    fn get_block(&mut self, bi: usize) -> Option<&[u8]> {
+        if self.cache_block.as_ref().is_some_and(|(idx, _)| *idx == bi) {
+            return self.cache_block.as_ref().map(|(_, data)| data.as_slice());
+        }
+        let &(off, zs) = self.block_offsets.get(bi)?;
+        let chunk_uncomp = self
+            .block_size
+            .min(self.uncomp_size.saturating_sub((bi as u64) * self.block_size))
+            as usize;
+        self.reader.seek(SeekFrom::Start(off)).ok()?;
+
+        let data = if zs == 0 {
+            let mut buf = vec![0u8; chunk_uncomp];
+            self.reader.read_exact(&mut buf).ok()?;
+            buf
+        } else {
+            let mut raw = vec![0u8; zs as usize];
+            self.reader.read_exact(&mut raw).ok()?;
+            if (zs as usize) == chunk_uncomp {
+                if looks_like_zlib(&raw) {
+                    decompress_zlib_exact(&raw, chunk_uncomp).unwrap_or(raw)
+                } else {
+                    raw
+                }
+            } else if looks_like_zlib(&raw) {
+                decompress_zlib_exact(&raw, chunk_uncomp)?
+            } else {
+                let mut dec = Vec::with_capacity(chunk_uncomp);
+                let mut d = DeflateDecoder::new(&raw[..]).take(chunk_uncomp as u64 + 1);
+                d.read_to_end(&mut dec).ok()?;
+                dec
+            }
+        };
+
+        self.cache_block = Some((bi, data));
+        self.cache_block.as_ref().map(|(_, d)| d.as_slice())
+    }
+
+    fn read_at(&mut self, pos: u64, len: usize) -> Option<Vec<u8>> {
+        if pos >= self.uncomp_size || len == 0 {
+            return Some(Vec::new());
+        }
+        let end = pos.saturating_add(len as u64).min(self.uncomp_size);
+        let total = (end - pos) as usize;
+        let mut out = Vec::with_capacity(total);
+        let mut cur = pos;
+        while cur < end {
+            let bi = (cur / self.block_size) as usize;
+            let bo = (cur % self.block_size) as usize;
+            let blk = self.get_block(bi)?;
+            if bo >= blk.len() {
+                return None;
+            }
+            let take = ((end - cur) as usize).min(blk.len() - bo);
+            out.extend_from_slice(&blk[bo..bo + take]);
+            cur += take as u64;
+        }
+        Some(out)
+    }
+}
+
+fn looks_like_zlib(raw: &[u8]) -> bool {
+    raw.len() >= 2 && raw[0] == 0x78 && matches!(raw[1], 0x01 | 0x5E | 0x9C | 0xDA)
+}
+
+fn decompress_zlib_exact(raw: &[u8], expected: usize) -> Option<Vec<u8>> {
+    let mut dec = Vec::with_capacity(expected);
+    let mut z = ZlibDecoder::new(raw).take(expected as u64 + 64);
+    z.read_to_end(&mut dec).ok()?;
+    Some(dec)
+}
+
+fn read_be_u40(slice: &[u8]) -> u64 {
+    ((slice[0] as u64) << 32)
+        | ((slice[1] as u64) << 24)
+        | ((slice[2] as u64) << 16)
+        | ((slice[3] as u64) << 8)
+        | (slice[4] as u64)
+}
+
+/// Stream a Sony PSARC (`PSAR`) archive from disk via `File::seek` and extract Unity
+/// `TextAsset` (`classID == 49`) entries from its internal `*.assets` / `mainData` files.
+pub fn extract_text_assets_from_psarc_file(path: &Path) -> Vec<(String, String)> {
+    let Ok(mut f) = File::open(path) else {
+        return Vec::new();
+    };
+    extract_text_assets_from_psarc_reader(&mut f)
+}
+
+/// Stream a Sony PSARC (`PSAR`) archive from any `Read + Seek` source and extract Unity
+/// `TextAsset` (`classID == 49`) entries from its internal `*.assets` / `mainData` files.
+pub fn extract_text_assets_from_psarc_reader<R: Read + Seek>(
+    reader: &mut R,
+) -> Vec<(String, String)> {
+    if reader.seek(SeekFrom::Start(0)).is_err() {
+        return Vec::new();
+    }
+    let mut hdr = [0u8; 32];
+    if reader.read_exact(&mut hdr).is_err() || &hdr[0..4] != b"PSAR" {
+        return Vec::new();
+    }
+    let comp = &hdr[8..12];
+    if comp != b"zlib" {
+        return Vec::new();
+    }
+    let toc_len = u32::from_be_bytes(hdr[12..16].try_into().unwrap()) as usize;
+    let entry_size = u32::from_be_bytes(hdr[16..20].try_into().unwrap()) as usize;
+    let num_files = u32::from_be_bytes(hdr[20..24].try_into().unwrap()) as usize;
+    let block_size = u32::from_be_bytes(hdr[24..28].try_into().unwrap()) as u64;
+
+    if entry_size < 30
+        || num_files < 2
+        || num_files > 200_000
+        || block_size == 0
+        || block_size > 16 * 1024 * 1024
+        || toc_len < 32 + num_files * entry_size
+        || toc_len > 64 * 1024 * 1024
+    {
+        return Vec::new();
+    }
+
+    let mut toc_buf = vec![0u8; toc_len - 32];
+    if reader.read_exact(&mut toc_buf).is_err() {
+        return Vec::new();
+    }
+
+    let mut entries = Vec::with_capacity(num_files);
+    for i in 0..num_files {
+        let base = i * entry_size;
+        let block_idx = u32::from_be_bytes(toc_buf[base + 16..base + 20].try_into().unwrap()) as usize;
+        let uncomp_size = read_be_u40(&toc_buf[base + 20..base + 25]);
+        let offset = read_be_u40(&toc_buf[base + 25..base + 30]);
+        entries.push(PsarcEntryMeta {
+            block_idx,
+            uncomp_size,
+            offset,
+        });
+    }
+
+    let zsize_width = if block_size <= 65_536 {
+        2usize
+    } else if block_size <= 16_777_216 {
+        3usize
+    } else {
+        4usize
+    };
+    let ztable_raw = &toc_buf[num_files * entry_size..];
+    let zcount = ztable_raw.len() / zsize_width;
+    let mut zsizes = Vec::with_capacity(zcount);
+    for i in 0..zcount {
+        let s = &ztable_raw[i * zsize_width..(i + 1) * zsize_width];
+        let v = match zsize_width {
+            2 => u16::from_be_bytes([s[0], s[1]]) as u32,
+            3 => ((s[0] as u32) << 16) | ((s[1] as u32) << 8) | (s[2] as u32),
+            _ => u32::from_be_bytes([s[0], s[1], s[2], s[3]]),
+        };
+        zsizes.push(v);
+    }
+
+    // Entry 0 is the newline-delimited manifest mapping entries 1..num_files -> paths
+    let manifest_bytes = {
+        let Some(mut stream0) = PsarcEntryStream::new(reader, block_size, &entries[0], &zsizes)
+        else {
+            return Vec::new();
+        };
+        let manifest_len = entries[0].uncomp_size.min(8 * 1024 * 1024) as usize;
+        match stream0.read_at(0, manifest_len) {
+            Some(b) => b,
+            None => return Vec::new(),
+        }
+    };
+    let manifest = String::from_utf8_lossy(&manifest_bytes);
+
+    let mut out = Vec::new();
+    for (idx_minus_one, raw_name) in manifest.lines().enumerate() {
+        let entry_idx = idx_minus_one + 1;
+        if entry_idx >= entries.len() {
+            break;
+        }
+        let lower = raw_name.trim().to_ascii_lowercase();
+        if lower.ends_with(".resource")
+            || lower.ends_with(".ress")
+            || lower.contains("unity default resources")
+            || lower.contains("unity_builtin_extra")
+        {
+            continue;
+        }
+        if !(lower.ends_with(".assets") || lower.ends_with("/maindata") || lower == "maindata") {
+            continue;
+        }
+        let Some(mut stream) =
+            PsarcEntryStream::new(reader, block_size, &entries[entry_idx], &zsizes)
+        else {
+            continue;
+        };
+        let total_size = stream.uncomp_size;
+        out.extend(extract_text_assets_from_serialized_source(
+            total_size,
+            |pos, len| stream.read_at(pos, len),
+        ));
+    }
+
+    out
+}
+
+fn extract_text_assets_from_serialized_file_streaming(path: &Path) -> Vec<(String, String)> {
+    let Ok(mut f) = File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(total_size) = f.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    extract_text_assets_from_serialized_source(total_size, |pos, len| {
+        if pos >= total_size || len == 0 {
+            return Some(Vec::new());
+        }
+        let to_read = (len as u64).min(total_size - pos) as usize;
+        f.seek(SeekFrom::Start(pos)).ok()?;
+        let mut buf = vec![0u8; to_read];
+        f.read_exact(&mut buf).ok()?;
+        Some(buf)
+    })
+}
+
+/// Streaming Unity `SerializedFile` (v15..v22+) `TextAsset` (`classID == 49`) extractor.
+/// Reads ONLY the small metadata header and the byte slices of `classID == 49` objects.
+fn extract_text_assets_from_serialized_source<F>(
+    total_size: u64,
+    mut read_at: F,
+) -> Vec<(String, String)>
+where
+    F: FnMut(u64, usize) -> Option<Vec<u8>>,
+{
+    if total_size < 48 {
+        return Vec::new();
+    }
+    let Some(hdr) = read_at(0, 48) else {
+        return Vec::new();
+    };
+    if hdr.len() < 24 {
+        return Vec::new();
+    }
+    let meta_size_32 = u32::from_be_bytes(hdr[0..4].try_into().unwrap()) as u64;
+    let file_size_32 = u32::from_be_bytes(hdr[4..8].try_into().unwrap()) as u64;
+    let version = u32::from_be_bytes(hdr[8..12].try_into().unwrap());
+    let data_offset_32 = u32::from_be_bytes(hdr[12..16].try_into().unwrap()) as u64;
+
+    let (big_endian, mut pos, data_base, meta_read_len) = if (15..=21).contains(&version) {
+        if file_size_32 == 0
+            || file_size_32 > total_size
+            || data_offset_32 > total_size
+            || meta_size_32 == 0
+            || meta_size_32 > 32 * 1024 * 1024
+        {
+            return Vec::new();
+        }
+        (
+            hdr[16] != 0,
+            20usize,
+            data_offset_32,
+            (meta_size_32 as usize).saturating_add(48),
+        )
+    } else if version >= 22 && hdr.len() >= 48 {
+        let meta_size_22 = u32::from_be_bytes(hdr[20..24].try_into().unwrap()) as u64;
+        let data_off_64 = u64::from_be_bytes(hdr[32..40].try_into().unwrap());
+        if data_off_64 >= total_size || meta_size_22 == 0 || meta_size_22 > 32 * 1024 * 1024 {
+            return Vec::new();
+        }
+        (
+            hdr[16] != 0,
+            48usize,
+            data_off_64,
+            (meta_size_22 as usize).saturating_add(64),
+        )
+    } else {
+        return Vec::new();
+    };
+
+    let Some(meta) = read_at(0, meta_read_len) else {
+        return Vec::new();
+    };
+
+    let read_u16 = |d: &[u8], p: &mut usize| -> Option<u16> {
+        let b: [u8; 2] = d.get(*p..*p + 2)?.try_into().ok()?;
+        *p += 2;
+        Some(if big_endian {
+            u16::from_be_bytes(b)
+        } else {
+            u16::from_le_bytes(b)
+        })
+    };
+    let read_u32 = |d: &[u8], p: &mut usize| -> Option<u32> {
+        let b: [u8; 4] = d.get(*p..*p + 4)?.try_into().ok()?;
+        *p += 4;
+        Some(if big_endian {
+            u32::from_be_bytes(b)
+        } else {
+            u32::from_le_bytes(b)
+        })
+    };
+    let read_i32 = |d: &[u8], p: &mut usize| -> Option<i32> { read_u32(d, p).map(|v| v as i32) };
+    let read_u64 = |d: &[u8], p: &mut usize| -> Option<u64> {
+        let b: [u8; 8] = d.get(*p..*p + 8)?.try_into().ok()?;
+        *p += 8;
+        Some(if big_endian {
+            u64::from_be_bytes(b)
+        } else {
+            u64::from_le_bytes(b)
+        })
+    };
+
+    if read_cstr(&meta, &mut pos).is_none() || read_i32(&meta, &mut pos).is_none() {
+        return Vec::new();
+    }
+    if pos >= meta.len() {
+        return Vec::new();
+    }
+    let enable_type_tree = meta[pos] != 0;
+    pos += 1;
+
+    let Some(type_count) = read_u32(&meta, &mut pos) else {
+        return Vec::new();
+    };
+    if type_count > 10_000 {
+        return Vec::new();
+    }
+
+    let mut type_class_ids: Vec<i32> = Vec::with_capacity(type_count as usize);
+    for _ in 0..type_count {
+        let Some(class_id) = read_i32(&meta, &mut pos) else {
+            return Vec::new();
+        };
+        if version >= 16 {
+            pos += 1;
+        }
+        if version >= 17 {
+            pos += 2;
+        }
+        if version >= 13 {
+            let is_script =
+                (version < 16 && class_id < 0) || (version >= 16 && class_id == 114);
+            if is_script {
+                pos += 16;
+            }
+            pos += 16;
+        }
+        if enable_type_tree {
+            let Some(node_cnt) = read_u32(&meta, &mut pos) else {
+                return Vec::new();
+            };
+            let Some(str_buf_sz) = read_u32(&meta, &mut pos) else {
+                return Vec::new();
+            };
+            let node_sz = if version >= 19 { 32usize } else { 24usize };
+            pos = pos
+                .saturating_add((node_cnt as usize).saturating_mul(node_sz))
+                .saturating_add(str_buf_sz as usize);
+            if version >= 21 {
+                let Some(dep_cnt) = read_u32(&meta, &mut pos) else {
+                    return Vec::new();
+                };
+                pos = pos.saturating_add((dep_cnt as usize).saturating_mul(4));
+            }
+        }
+        type_class_ids.push(class_id);
+    }
+
+    let Some(obj_count) = read_u32(&meta, &mut pos) else {
+        return Vec::new();
+    };
+    if obj_count > 500_000 {
+        return Vec::new();
+    }
+
+    let mut text_ranges: Vec<(u64, usize)> = Vec::new();
+    for _ in 0..obj_count {
+        pos = (pos + 3) & !3;
+        if read_u64(&meta, &mut pos).is_none() {
+            break;
+        }
+        let byte_start = if version >= 22 {
+            let Some(v) = read_u64(&meta, &mut pos) else {
+                break;
+            };
+            v
+        } else {
+            let Some(v) = read_u32(&meta, &mut pos) else {
+                break;
+            };
+            v as u64
+        };
+        let Some(byte_size) = read_u32(&meta, &mut pos) else {
+            break;
+        };
+        let Some(type_id) = read_i32(&meta, &mut pos) else {
+            break;
+        };
+        let class_id = if version < 16 {
+            let Some(cid) = read_u16(&meta, &mut pos) else {
+                break;
+            };
+            pos += 2; // isDestroyed / scriptTypeIndex
+            cid as i32
+        } else {
+            type_class_ids.get(type_id as usize).copied().unwrap_or(0)
+        };
+        if version == 15 {
+            pos += 1; // stripped
+        }
+
+        if class_id == 49 && (12..=8 * 1024 * 1024).contains(&(byte_size as usize)) {
+            let abs = data_base.saturating_add(byte_start);
+            if abs.saturating_add(byte_size as u64) <= total_size {
+                text_ranges.push((abs, byte_size as usize));
+            }
+        }
+    }
+
+    // Sort by offset so block-compressed archives (e.g. PSARC) read sequentially with maximal cache hits
+    text_ranges.sort_unstable_by_key(|&(off, _)| off);
+
+    let mut out = Vec::with_capacity(text_ranges.len());
+    for (abs, sz) in text_ranges {
+        if let Some(obj_buf) = read_at(abs, sz) {
+            if let Some((name, script)) = parse_unity_text_asset(&obj_buf, big_endian) {
+                out.push((name, script));
+            }
+        }
+    }
+    out
 }

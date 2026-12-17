@@ -3922,13 +3922,17 @@ mod debonosu_tests {
             .iter()
             .any(|n| n.contains("deduplicated 1 superseded")));
 
-        // Verify engine registry reports 30 engines including Debonosu Works, Light.vn, SystemSoft Alpha, and Nintendo 3DS
+        // Verify engine registry reports 31 engines including Debonosu Works, Light.vn, SystemSoft Alpha, Nintendo 3DS, and PS Vita
         let info = vn_wordcount::tool_info();
-        assert_eq!(info.supported_engines_count, 30);
+        assert_eq!(info.supported_engines_count, 31);
         assert!(info.supported_engines.iter().any(|e| e == "Debonosu Works"));
         assert!(info.supported_engines.iter().any(|e| e == "Light.vn"));
         assert!(info.supported_engines.iter().any(|e| e == "SystemSoft Alpha"));
         assert!(info.supported_engines.iter().any(|e| e == "Nintendo 3DS (RomFS)"));
+        assert!(info
+            .supported_engines
+            .iter()
+            .any(|e| e == "PS Vita (CRIWARE CPK / Script)"));
     }
 }
 
@@ -4604,5 +4608,567 @@ jpn,chn,kor\r\n\
             scan_game_dir_with_options(tmp_enc.path(), &ScanOptions { sample_count: 5 }).unwrap();
         assert_eq!(res_enc.engine_id, "nintendo3ds");
         assert_eq!(res_enc.status, ScanStatus::EncryptedUnsupported);
+    }
+}
+
+mod psvita_tests {
+    use super::*;
+    use vn_wordcount::engines::psvita::{
+        clean_vita_scenario_text, extract_cat_subfiles, is_font_remapped_sjis_cat,
+        parse_bracket_scenario_lines, parse_param_sfo, read_cpk_entry_bytes, read_cpk_toc,
+    };
+    use vn_wordcount::engines::unity::{
+        extract_text_assets_from_psarc_reader, extract_unity_sheet_json_dialogue,
+    };
+
+    fn build_synthetic_sfo(title_id: &str, app_ver: &str) -> Vec<u8> {
+        let mut keys = Vec::new();
+        let k0_off = keys.len() as u16;
+        keys.extend_from_slice(b"APP_VER\0");
+        let k1_off = keys.len() as u16;
+        keys.extend_from_slice(b"ATTRIBUTE\0");
+        let k2_off = keys.len() as u16;
+        keys.extend_from_slice(b"TITLE_ID\0");
+        while keys.len() % 4 != 0 {
+            keys.push(0);
+        }
+
+        let mut data = Vec::new();
+        let d0_off = data.len() as u32;
+        let mut v0 = app_ver.as_bytes().to_vec();
+        v0.push(0);
+        let v0_len = v0.len() as u32;
+        while v0.len() % 4 != 0 {
+            v0.push(0);
+        }
+        data.extend_from_slice(&v0);
+
+        let d1_off = data.len() as u32;
+        data.extend_from_slice(&42u32.to_le_bytes());
+
+        let d2_off = data.len() as u32;
+        let mut v2 = title_id.as_bytes().to_vec();
+        v2.push(0);
+        let v2_len = v2.len() as u32;
+        while v2.len() % 4 != 0 {
+            v2.push(0);
+        }
+        data.extend_from_slice(&v2);
+
+        let key_table_off = (20 + 3 * 16) as u32;
+        let data_table_off = key_table_off + keys.len() as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x00PSF");
+        out.extend_from_slice(&0x0000_0101u32.to_le_bytes());
+        out.extend_from_slice(&key_table_off.to_le_bytes());
+        out.extend_from_slice(&data_table_off.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+
+        // Entry 0: APP_VER
+        out.extend_from_slice(&k0_off.to_le_bytes());
+        out.extend_from_slice(&0x0204u16.to_le_bytes());
+        out.extend_from_slice(&v0_len.to_le_bytes());
+        out.extend_from_slice(&(v0.len() as u32).to_le_bytes());
+        out.extend_from_slice(&d0_off.to_le_bytes());
+        // Entry 1: ATTRIBUTE
+        out.extend_from_slice(&k1_off.to_le_bytes());
+        out.extend_from_slice(&0x0404u16.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&d1_off.to_le_bytes());
+        // Entry 2: TITLE_ID
+        out.extend_from_slice(&k2_off.to_le_bytes());
+        out.extend_from_slice(&0x0204u16.to_le_bytes());
+        out.extend_from_slice(&v2_len.to_le_bytes());
+        out.extend_from_slice(&(v2.len() as u32).to_le_bytes());
+        out.extend_from_slice(&d2_off.to_le_bytes());
+
+        out.extend_from_slice(&keys);
+        out.extend_from_slice(&data);
+        out
+    }
+
+    fn build_synthetic_cat(subfiles: &[&[u8]]) -> Vec<u8> {
+        let count = subfiles.len();
+        let off_tbl = 0x10usize;
+        let header_tables_len = off_tbl + (count + 1) * 4 + count * 4;
+        let data_start = (header_tables_len + 15) & !15;
+
+        let mut offsets = vec![0u32];
+        let mut sizes = Vec::with_capacity(count);
+        let mut body = Vec::new();
+        let mut cur = data_start;
+        for &sub in subfiles {
+            offsets.push(cur as u32);
+            sizes.push(sub.len() as u32);
+            body.extend_from_slice(sub);
+            while (data_start + body.len()) % 16 != 0 {
+                body.push(0);
+            }
+            cur = data_start + body.len();
+        }
+
+        let mut inner = Vec::new();
+        inner.extend_from_slice(&1u32.to_le_bytes());
+        inner.extend_from_slice(&(count as u32).to_le_bytes());
+        inner.extend_from_slice(&5u32.to_le_bytes());
+        inner.extend_from_slice(&(off_tbl as u32).to_le_bytes());
+        for o in offsets {
+            inner.extend_from_slice(&o.to_le_bytes());
+        }
+        for s in sizes {
+            inner.extend_from_slice(&s.to_le_bytes());
+        }
+        inner.resize(data_start, 0);
+        inner.extend_from_slice(&body);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0x20u32.to_le_bytes());
+        out.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+        out.extend_from_slice(&5u32.to_le_bytes());
+        out.extend_from_slice(&(count as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&inner);
+        out
+    }
+
+    fn build_utf_table(cols: &[(&str, u8)], rows: &[Vec<Vec<u8>>], strings: &[u8]) -> Vec<u8> {
+        let mut str_buf = b"<NULL>\0".to_vec();
+        let mut col_name_offs = Vec::new();
+        for &(name, _) in cols {
+            col_name_offs.push(str_buf.len() as u32);
+            str_buf.extend_from_slice(name.as_bytes());
+            str_buf.push(0);
+        }
+        let extra_str_base = str_buf.len() as u32;
+        let _ = extra_str_base;
+        str_buf.extend_from_slice(strings);
+
+        let mut schema = Vec::new();
+        for (i, &(_, ctype)) in cols.iter().enumerate() {
+            schema.push(0x50 | ctype); // per-row value
+            schema.extend_from_slice(&col_name_offs[i].to_be_bytes());
+        }
+
+        let row_len: usize = rows
+            .first()
+            .map(|r| r.iter().map(|v| v.len()).sum())
+            .unwrap_or(0);
+        let rows_off = (24 + schema.len()) as u32;
+        let mut rows_buf = Vec::new();
+        for r in rows {
+            for cell in r {
+                rows_buf.extend_from_slice(cell);
+            }
+        }
+        let strings_off = rows_off + rows_buf.len() as u32;
+        let data_off = strings_off + str_buf.len() as u32;
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&rows_off.to_be_bytes());
+        payload.extend_from_slice(&strings_off.to_be_bytes());
+        payload.extend_from_slice(&data_off.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes()); // table_name_off = "<NULL>"
+        payload.extend_from_slice(&(cols.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&(row_len as u16).to_be_bytes());
+        payload.extend_from_slice(&(rows.len() as u32).to_be_bytes());
+        payload.extend_from_slice(&schema);
+        payload.extend_from_slice(&rows_buf);
+        payload.extend_from_slice(&str_buf);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"@UTF");
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    fn cri_xor_obfuscate(buf: &mut [u8]) {
+        let mut m: u32 = 0x655f;
+        for b in buf.iter_mut() {
+            *b ^= (m & 0xFF) as u8;
+            m = (m.wrapping_mul(0x4115)) & 0xFFFF;
+        }
+    }
+
+    fn build_synthetic_cpk(entries: &[(&str, &str, &[u8])], obfuscate_utf: bool) -> Vec<u8> {
+        let toc_offset: u64 = 0x200;
+        let content_offset: u64 = 0x800;
+
+        // Build TOC string pool & rows
+        // Columns: DirName (10), FileName (10), FileSize (4), ExtractSize (4), FileOffset (6)
+        let toc_cols = [
+            ("DirName", 10u8),
+            ("FileName", 10u8),
+            ("FileSize", 4u8),
+            ("ExtractSize", 4u8),
+            ("FileOffset", 6u8),
+        ];
+        // Compute base offset of user strings inside build_utf_table's str_buf
+        let mut prefix_len = b"<NULL>\0".len();
+        for &(name, _) in &toc_cols {
+            prefix_len += name.len() + 1;
+        }
+
+        let mut user_strings = Vec::new();
+        let mut toc_rows = Vec::new();
+        let mut file_blobs = Vec::new();
+        let mut cur_rel_off: u64 = content_offset - toc_offset;
+
+        for &(dir, name, data) in entries {
+            let dir_off = (prefix_len + user_strings.len()) as u32;
+            user_strings.extend_from_slice(dir.as_bytes());
+            user_strings.push(0);
+            let name_off = (prefix_len + user_strings.len()) as u32;
+            user_strings.extend_from_slice(name.as_bytes());
+            user_strings.push(0);
+
+            toc_rows.push(vec![
+                dir_off.to_be_bytes().to_vec(),
+                name_off.to_be_bytes().to_vec(),
+                (data.len() as u32).to_be_bytes().to_vec(),
+                (data.len() as u32).to_be_bytes().to_vec(),
+                cur_rel_off.to_be_bytes().to_vec(),
+            ]);
+            file_blobs.push((toc_offset + cur_rel_off, data));
+            cur_rel_off += ((data.len() as u64) + 15) & !15;
+        }
+
+        let mut toc_utf = build_utf_table(&toc_cols, &toc_rows, &user_strings);
+        if obfuscate_utf {
+            cri_xor_obfuscate(&mut toc_utf);
+        }
+
+        let hdr_cols = [("TocOffset", 6u8), ("ContentOffset", 6u8)];
+        let hdr_rows = vec![vec![
+            toc_offset.to_be_bytes().to_vec(),
+            content_offset.to_be_bytes().to_vec(),
+        ]];
+        let mut hdr_utf = build_utf_table(&hdr_cols, &hdr_rows, &[]);
+        if obfuscate_utf {
+            cri_xor_obfuscate(&mut hdr_utf);
+        }
+
+        let total_len = file_blobs
+            .last()
+            .map(|(off, d)| (*off as usize) + d.len() + 16)
+            .unwrap_or(content_offset as usize);
+        let mut cpk = vec![0u8; total_len];
+        cpk[0..4].copy_from_slice(b"CPK ");
+        cpk[4..8].copy_from_slice(&0xFFu32.to_le_bytes());
+        cpk[8..16].copy_from_slice(&(hdr_utf.len() as u64).to_le_bytes());
+        cpk[16..16 + hdr_utf.len()].copy_from_slice(&hdr_utf);
+
+        let t = toc_offset as usize;
+        cpk[t..t + 4].copy_from_slice(b"TOC ");
+        cpk[t + 4..t + 8].copy_from_slice(&0xFFu32.to_le_bytes());
+        cpk[t + 8..t + 16].copy_from_slice(&(toc_utf.len() as u64).to_le_bytes());
+        cpk[t + 16..t + 16 + toc_utf.len()].copy_from_slice(&toc_utf);
+
+        for (off, data) in file_blobs {
+            let o = off as usize;
+            cpk[o..o + data.len()].copy_from_slice(data);
+        }
+        cpk
+    }
+
+    fn build_synthetic_serialized_file_v15(text_assets: &[(&str, &str)]) -> Vec<u8> {
+        let mut obj_payloads = Vec::new();
+        let mut obj_ranges = Vec::new();
+        for &(name, script) in text_assets {
+            let start = obj_payloads.len() as u32;
+            obj_payloads.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            obj_payloads.extend_from_slice(name.as_bytes());
+            while obj_payloads.len() % 4 != 0 {
+                obj_payloads.push(0);
+            }
+            obj_payloads.extend_from_slice(&(script.len() as u32).to_le_bytes());
+            obj_payloads.extend_from_slice(script.as_bytes());
+            while obj_payloads.len() % 4 != 0 {
+                obj_payloads.push(0);
+            }
+            let sz = (obj_payloads.len() as u32) - start;
+            obj_ranges.push((start, sz));
+        }
+
+        let mut meta = Vec::new();
+        meta.extend_from_slice(b"5.0.2p4\0");
+        meta.extend_from_slice(&30i32.to_le_bytes()); // PS Vita platform
+        meta.push(0u8); // enable_type_tree = false
+        meta.extend_from_slice(&1u32.to_le_bytes()); // type_count = 1
+        meta.extend_from_slice(&49i32.to_le_bytes()); // classID = 49 (TextAsset)
+        meta.extend_from_slice(&[0u8; 16]); // old_type_hash
+
+        meta.extend_from_slice(&(obj_ranges.len() as u32).to_le_bytes());
+        for (idx, &(bstart, bsize)) in obj_ranges.iter().enumerate() {
+            // Align to 4 bytes relative to file offset (header is 20 bytes, which is 4-aligned)
+            while meta.len() % 4 != 0 {
+                meta.push(0);
+            }
+            meta.extend_from_slice(&((idx + 1) as u64).to_le_bytes()); // pathID
+            meta.extend_from_slice(&bstart.to_le_bytes());
+            meta.extend_from_slice(&bsize.to_le_bytes());
+            meta.extend_from_slice(&0i32.to_le_bytes()); // type_id
+            meta.extend_from_slice(&49u16.to_le_bytes()); // class_id (v15)
+            meta.extend_from_slice(&0u16.to_le_bytes()); // isDestroyed
+            meta.push(0u8); // stripped (v15)
+        }
+
+        let meta_size = meta.len() as u32;
+        let data_offset = ((20 + meta.len() + 15) & !15) as u32;
+        let file_size = data_offset + obj_payloads.len() as u32;
+
+        let mut out = Vec::with_capacity(file_size as usize);
+        out.extend_from_slice(&meta_size.to_be_bytes());
+        out.extend_from_slice(&file_size.to_be_bytes());
+        out.extend_from_slice(&15u32.to_be_bytes()); // version 15
+        out.extend_from_slice(&data_offset.to_be_bytes());
+        out.push(0u8); // little-endian
+        out.extend_from_slice(&[0u8; 3]); // reserved
+        out.extend_from_slice(&meta);
+        out.resize(data_offset as usize, 0);
+        out.extend_from_slice(&obj_payloads);
+        out
+    }
+
+    fn build_synthetic_psarc(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let block_size: u32 = 65_536;
+        let manifest: String = files
+            .iter()
+            .map(|(n, _)| *n)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut all_blobs: Vec<&[u8]> = Vec::with_capacity(files.len() + 1);
+        all_blobs.push(manifest.as_bytes());
+        for (_, data) in files {
+            all_blobs.push(data);
+        }
+
+        let mut zsizes: Vec<u16> = Vec::new();
+        let mut compressed_chunks: Vec<Vec<u8>> = Vec::new();
+        let mut entry_block_starts: Vec<u32> = Vec::new();
+        let mut entry_uncomp_sizes: Vec<u64> = Vec::new();
+
+        for blob in &all_blobs {
+            entry_block_starts.push(zsizes.len() as u32);
+            entry_uncomp_sizes.push(blob.len() as u64);
+            for chunk in blob.chunks(block_size as usize) {
+                let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(chunk).unwrap();
+                let z = enc.finish().unwrap();
+                if z.len() < chunk.len() && z.len() < block_size as usize {
+                    zsizes.push(z.len() as u16);
+                    compressed_chunks.push(z);
+                } else {
+                    zsizes.push(if chunk.len() == block_size as usize {
+                        0
+                    } else {
+                        chunk.len() as u16
+                    });
+                    compressed_chunks.push(chunk.to_vec());
+                }
+            }
+        }
+
+        let num_files = all_blobs.len() as u32;
+        let entry_size: u32 = 30;
+        let toc_len = 32 + num_files * entry_size + (zsizes.len() as u32) * 2;
+
+        let mut entry_offsets = Vec::new();
+        let mut cur_off = toc_len as u64;
+        let mut chunk_idx = 0usize;
+        for blob in &all_blobs {
+            entry_offsets.push(cur_off);
+            let nblocks = blob.len().div_ceil(block_size as usize);
+            for _ in 0..nblocks {
+                cur_off += compressed_chunks[chunk_idx].len() as u64;
+                chunk_idx += 1;
+            }
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PSAR");
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&4u16.to_be_bytes());
+        out.extend_from_slice(b"zlib");
+        out.extend_from_slice(&toc_len.to_be_bytes());
+        out.extend_from_slice(&entry_size.to_be_bytes());
+        out.extend_from_slice(&num_files.to_be_bytes());
+        out.extend_from_slice(&block_size.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+
+        for i in 0..all_blobs.len() {
+            out.extend_from_slice(&[0u8; 16]); // md5 placeholder
+            out.extend_from_slice(&entry_block_starts[i].to_be_bytes());
+            let usz = entry_uncomp_sizes[i];
+            out.extend_from_slice(&usz.to_be_bytes()[3..8]);
+            let off = entry_offsets[i];
+            out.extend_from_slice(&off.to_be_bytes()[3..8]);
+        }
+        for zs in zsizes {
+            out.extend_from_slice(&zs.to_be_bytes());
+        }
+        for c in compressed_chunks {
+            out.extend_from_slice(&c);
+        }
+        out
+    }
+
+    #[test]
+    fn test_psvita_param_sfo_cpk_cat_and_font_remap_fallback() {
+        let sfo = build_synthetic_sfo("PCSG99901", "01.00");
+        let parsed = parse_param_sfo(&sfo).expect("parse synthetic param.sfo");
+        assert_eq!(parsed.get("TITLE_ID").map(String::as_str), Some("PCSG99901"));
+        assert_eq!(parsed.get("APP_VER").map(String::as_str), Some("01.00"));
+        assert_eq!(parsed.get("ATTRIBUTE").map(String::as_str), Some("42"));
+
+        assert_eq!(
+            clean_vita_scenario_text("<c緑>ガッツ</c>が増加した。"),
+            "ガッツが増加した。"
+        );
+
+        let jp_script_text = "[スクリプト開始]\r\n[背景：事務所]\r\n\
+            [台詞：ヒロイン：おはよう！今日もライブに向けて頑張ろうね！：001_0001：：0]\r\n\
+            [台詞：ナレーション：<c緑>ガッツ</c>が２０上昇した。：：：1]\r\n\
+            [選択肢ワード：歌のレッスンをする]\r\n\
+            [スクリプト終了]\r\n";
+        let (jp_sjis, _, _) = encoding_rs::SHIFT_JIS.encode(jp_script_text);
+        let clean_cat = build_synthetic_cat(&[jp_sjis.as_ref()]);
+        let extracted = extract_cat_subfiles(&clean_cat);
+        assert_eq!(extracted.len(), 1);
+        assert!(!is_font_remapped_sjis_cat(&extracted));
+        let lines = parse_bracket_scenario_lines(extracted[0]);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("おはよう"));
+        assert_eq!(lines[1], "ガッツが２０上昇した。");
+        assert_eq!(lines[2], "歌のレッスンをする");
+
+        // Synthetic custom bitmap-font-remapped Shift-JIS loose override (heavy JIS Level-2 kanji)
+        let mut remapped_sub = Vec::new();
+        remapped_sub.extend_from_slice(&[0x5B, 0x91, 0xE4, 0x8E, 0x8C, 0x81, 0x46]); // [台詞：
+        remapped_sub.extend_from_slice(&[0x98, 0x44, 0x98, 0x45, 0x81, 0x46]); // speaker：
+        for _ in 0..80 {
+            remapped_sub.extend_from_slice(&[0x99, 0xA0]); // JIS Level-2 kanji
+        }
+        remapped_sub.extend_from_slice(&[0x81, 0x46, 0x81, 0x46, 0x30, 0x5D]); // ：：0]
+        let remapped_cat = build_synthetic_cat(&[&remapped_sub]);
+        assert!(is_font_remapped_sjis_cat(&extract_cat_subfiles(&remapped_cat)));
+
+        // Pack clean `.cat` into an XOR-obfuscated CRIWARE `.cpk`
+        let cpk_bytes = build_synthetic_cpk(
+            &[("script/script", "hero_scenario.cat", &clean_cat)],
+            true,
+        );
+        let mut cur = Cursor::new(cpk_bytes.clone());
+        let toc = read_cpk_toc(&mut cur).expect("read CPK TOC");
+        assert_eq!(toc.len(), 1);
+        assert_eq!(toc[0].file_name, "hero_scenario.cat");
+        assert_eq!(read_cpk_entry_bytes(&mut cur, &toc[0]).unwrap(), clean_cat);
+
+        // Full end-to-end Vita directory scan: font-remapped loose override is skipped in favor of CPK
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("sce_sys")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("romdata/cpk")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("romdata/script/script")).unwrap();
+        std::fs::write(tmp.path().join("sce_sys/param.sfo"), &sfo).unwrap();
+        std::fs::write(tmp.path().join("romdata/cpk/game.cpk"), &cpk_bytes).unwrap();
+        std::fs::write(
+            tmp.path().join("romdata/script/script/hero_scenario.cat"),
+            &remapped_cat,
+        )
+        .unwrap();
+
+        let res =
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+        assert_eq!(res.engine_id, "psvita");
+        assert_eq!(res.status, ScanStatus::Supported);
+        assert_eq!(res.detected_language, DetectedLanguage::Japanese);
+        assert_eq!(res.line_count, 3);
+        assert!(res
+            .notes
+            .iter()
+            .any(|n| n.contains("Skipped 1 loose font-remapped")));
+        assert!(res.notes.iter().any(|n| n.contains("PCSG99901")));
+    }
+
+    #[test]
+    fn test_psvita_unity_psarc_and_sheet_json_scanner() {
+        let story_json = r#"{
+            "Sheets": [{
+                "Name": "Chapter01",
+                "Data": [
+                    ["BGM", "BGM001", "", "", "", "", "", ""],
+                    ["SE", "ドアが開く音", "0", "", "", "", "", ""],
+                    ["Conversation", "主人公", "0", "", "", "", "早安，今天的天气真好啊！", "CH01_0001"],
+                    ["Conversation", "女主角", "0", "", "", "", "我们一起去海边散步吧？", "CH01_0002"],
+                    ["Selection", "答应一起去", "要和她一起去吗？", "", "", "", "", ""]
+                ]
+            }]
+        }"#;
+        let debug_pose_json = r#"{
+            "Sheets": [{
+                "Name": "FT00",
+                "Data": [
+                    ["Conversation", "主人公", "0", "", "", "", "ポーズ1表情a_服装01", ""],
+                    ["Conversation", "主人公", "0", "", "", "", "ポーズ1表情b_服装02", ""]
+                ]
+            }]
+        }"#;
+        let config_json = r#"{
+            "Sheets": [{
+                "Name": "SR_config",
+                "Data": [
+                    ["0", "FPS", "30"],
+                    ["1", "Speed", "0.2"]
+                ]
+            }]
+        }"#;
+
+        let extracted = extract_unity_sheet_json_dialogue(story_json).unwrap();
+        assert_eq!(extracted.len(), 4);
+        assert!(extract_unity_sheet_json_dialogue(debug_pose_json)
+            .unwrap()
+            .is_empty());
+        assert!(extract_unity_sheet_json_dialogue(config_json)
+            .unwrap()
+            .is_empty());
+
+        let assets_bytes = build_synthetic_serialized_file_v15(&[
+            ("Chapter01", story_json),
+            ("FT00", debug_pose_json),
+            ("SR_config", config_json),
+        ]);
+        let psarc_bytes = build_synthetic_psarc(&[("Media/resources.assets", &assets_bytes)]);
+
+        let mut cur = Cursor::new(psarc_bytes.clone());
+        let tas = extract_text_assets_from_psarc_reader(&mut cur);
+        assert_eq!(tas.len(), 3);
+
+        // Full end-to-end PS Vita Unity directory scan
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("sce_sys")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("Media/Managed")).unwrap();
+        std::fs::write(
+            tmp.path().join("sce_sys/param.sfo"),
+            build_synthetic_sfo("PCSG99902", "01.00"),
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("Media/Managed/UnityEngine.dll"), b"MZ").unwrap();
+        std::fs::write(tmp.path().join("archive.psarc"), &psarc_bytes).unwrap();
+
+        let res =
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+        assert_eq!(res.engine_id, "unity");
+        assert_eq!(res.status, ScanStatus::Supported);
+        assert_eq!(res.detected_language, DetectedLanguage::Chinese);
+        assert_eq!(res.line_count, 4);
+        assert_eq!(res.files_scanned, 1);
+        assert!(res
+            .notes
+            .iter()
+            .any(|n| n.contains("archive.psarc: 1 story TextAsset")));
     }
 }

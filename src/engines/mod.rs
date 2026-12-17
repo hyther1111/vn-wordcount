@@ -22,6 +22,7 @@ pub mod nintendo3ds;
 pub mod nscripter;
 pub mod nwjs;
 pub mod plain_patch;
+pub mod psvita;
 pub mod qlie;
 pub mod reallive;
 pub mod renpy;
@@ -85,6 +86,7 @@ pub fn primary_scanners() -> Vec<Box<dyn EngineScanner>> {
         Box::new(lightvn::LightVnScanner),
         Box::new(systemsoft::SystemSoftScanner),
         Box::new(nintendo3ds::Nintendo3dsScanner),
+        Box::new(psvita::PsVitaScanner),
     ]
 }
 

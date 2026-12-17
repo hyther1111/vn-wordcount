@@ -362,7 +362,8 @@ pub fn resolve_nested_game_dir(dir: &Path) -> PathBuf {
                 } else if matches!(
                     ext.as_str(),
                     "xp3" | "arc" | "pfs" | "hcb" | "pck" | "tcd" | "ypf" | "int" | "war"
-                        | "nsa" | "rpa" | "asar" | "ain" | "noa" | "3ds" | "cci"
+                        | "nsa" | "rpa" | "asar" | "ain" | "noa" | "3ds" | "cci" | "psarc"
+                        | "cpk"
                 ) {
                     has_top_archive = true;
                 }
@@ -372,7 +373,7 @@ pub fn resolve_nested_game_dir(dir: &Path) -> PathBuf {
         }
     }
 
-    if has_top_exe || has_top_archive {
+    if has_top_exe || has_top_archive || dir.join("sce_sys").join("param.sfo").is_file() {
         return dir.to_path_buf();
     }
 
@@ -421,7 +422,8 @@ fn dir_has_game_markers(dir: &Path) -> bool {
                     ext.to_ascii_lowercase().as_str(),
                     "exe" | "xp3" | "arc" | "pfs" | "hcb" | "mes" | "pck" | "tcd" | "ypf"
                         | "int" | "war" | "rpa" | "nsa" | "pack" | "alf" | "bin" | "iso"
-                        | "ain" | "noa" | "csx" | "3ds" | "cci" | "mcdat" | "sd"
+                        | "ain" | "noa" | "csx" | "3ds" | "cci" | "mcdat" | "sd" | "psarc"
+                        | "cpk"
                 ) {
                     return true;
                 }
@@ -432,6 +434,7 @@ fn dir_has_game_markers(dir: &Path) -> bool {
                     || name.eq_ignore_ascii_case("GameData")
                     || name.eq_ignore_ascii_case("data")
                     || name.eq_ignore_ascii_case("game")
+                    || name.eq_ignore_ascii_case("sce_sys")
                 {
                     return true;
                 }
