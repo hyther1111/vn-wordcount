@@ -362,7 +362,7 @@ pub fn resolve_nested_game_dir(dir: &Path) -> PathBuf {
                 } else if matches!(
                     ext.as_str(),
                     "xp3" | "arc" | "pfs" | "hcb" | "pck" | "tcd" | "ypf" | "int" | "war"
-                        | "nsa" | "rpa" | "asar" | "ain" | "noa"
+                        | "nsa" | "rpa" | "asar" | "ain" | "noa" | "3ds" | "cci"
                 ) {
                     has_top_archive = true;
                 }
@@ -421,7 +421,7 @@ fn dir_has_game_markers(dir: &Path) -> bool {
                     ext.to_ascii_lowercase().as_str(),
                     "exe" | "xp3" | "arc" | "pfs" | "hcb" | "mes" | "pck" | "tcd" | "ypf"
                         | "int" | "war" | "rpa" | "nsa" | "pack" | "alf" | "bin" | "iso"
-                        | "ain" | "noa" | "csx"
+                        | "ain" | "noa" | "csx" | "3ds" | "cci" | "mcdat" | "sd"
                 ) {
                     return true;
                 }
@@ -462,10 +462,13 @@ pub fn is_ignored_dir_name(path: &Path) -> bool {
         || lower == "manual"
         || lower == "soundtrack"
         || lower == "artbook"
+        || lower == "patch_files"
         || lower.contains("备份")
+        || lower.contains("備份")
         || lower.contains("存档")
         || lower.contains("特典")
         || lower.contains("补丁")
+        || lower.contains("補丁")
         || lower.contains("patch_backup")
 }
 

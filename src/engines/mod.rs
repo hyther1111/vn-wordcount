@@ -14,9 +14,11 @@ pub mod eushully;
 pub mod fingerprint;
 pub mod fvp;
 pub mod kirikiri;
+pub mod lightvn;
 pub mod majiro;
 pub mod mtale;
 pub mod nexas;
+pub mod nintendo3ds;
 pub mod nscripter;
 pub mod nwjs;
 pub mod plain_patch;
@@ -28,6 +30,7 @@ pub mod rpgmaker;
 pub mod shiinario;
 pub mod siglus;
 pub mod silkys;
+pub mod systemsoft;
 pub mod unity;
 pub mod yuris;
 
@@ -79,6 +82,9 @@ pub fn primary_scanners() -> Vec<Box<dyn EngineScanner>> {
         Box::new(shiinario::ShiinaRioScanner),
         Box::new(entis::EntisScanner),
         Box::new(debonosu::DebonosuScanner),
+        Box::new(lightvn::LightVnScanner),
+        Box::new(systemsoft::SystemSoftScanner),
+        Box::new(nintendo3ds::Nintendo3dsScanner),
     ]
 }
 

@@ -3922,10 +3922,13 @@ mod debonosu_tests {
             .iter()
             .any(|n| n.contains("deduplicated 1 superseded")));
 
-        // Verify engine registry reports 27 engines including Debonosu Works
+        // Verify engine registry reports 30 engines including Debonosu Works, Light.vn, SystemSoft Alpha, and Nintendo 3DS
         let info = vn_wordcount::tool_info();
-        assert_eq!(info.supported_engines_count, 27);
+        assert_eq!(info.supported_engines_count, 30);
         assert!(info.supported_engines.iter().any(|e| e == "Debonosu Works"));
+        assert!(info.supported_engines.iter().any(|e| e == "Light.vn"));
+        assert!(info.supported_engines.iter().any(|e| e == "SystemSoft Alpha"));
+        assert!(info.supported_engines.iter().any(|e| e == "Nintendo 3DS (RomFS)"));
     }
 }
 
@@ -4262,5 +4265,344 @@ mod kirikiri_multilang_tests {
             .notes
             .iter()
             .any(|n| n.contains("deduplicated 1 superseded")));
+    }
+}
+
+mod v013_engine_tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use vn_wordcount::engines::lightvn::{clean_lightvn_text, decrypt_mcdat};
+    use vn_wordcount::engines::nintendo3ds::{clean_3ds_dialogue_line, extract_sscr_dialogue_lines};
+    use vn_wordcount::engines::systemsoft::extract_sd_dialogue_lines;
+    use vn_wordcount::engines::unity::parse_unity_pck_entries;
+
+    fn build_unity_pck(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let cnt = entries.len() as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(&1u32.to_le_bytes()); // ver = 1
+        out.extend_from_slice(&cnt.to_le_bytes());
+        out.resize(0x20, 0);
+
+        let encoded_names: Vec<Vec<u8>> = entries
+            .iter()
+            .map(|(n, _)| {
+                n.encode_utf16()
+                    .flat_map(|u| u.to_le_bytes())
+                    .collect::<Vec<u8>>()
+            })
+            .collect();
+        for nm in &encoded_names {
+            out.extend_from_slice(&(nm.len() as u32).to_le_bytes());
+        }
+        for nm in &encoded_names {
+            out.extend_from_slice(nm);
+        }
+        let tbl_pos = out.len();
+        out.resize(tbl_pos + entries.len() * 16, 0);
+        for (i, (_, payload)) in entries.iter().enumerate() {
+            let off = out.len() as u64;
+            let sz = payload.len() as u64;
+            out.extend_from_slice(payload);
+            out[tbl_pos + i * 16..tbl_pos + i * 16 + 8].copy_from_slice(&off.to_le_bytes());
+            out[tbl_pos + i * 16 + 8..tbl_pos + i * 16 + 16].copy_from_slice(&sz.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn test_unity_multilingual_pck_bytes_and_encrypted_detection() {
+        // 1. Plaintext multilingual .pck.bytes with <r=...> ruby tag stripping
+        let ja_tsv = "id\ttext\n1\t「朝の<r=ひかり>光</r>が部屋に差し込む。」\n2\t「さあ、出発しよう！」\n";
+        let cn_tsv = "id\ttext\n1\t「清晨的阳光照进房间。」\n2\t「走吧，我们出发！」\n";
+        let pck = build_unity_pck(&[
+            ("Scenario-ja-0101.tsv", ja_tsv.as_bytes()),
+            ("Scenario-zh-CN-0101.tsv", cn_tsv.as_bytes()),
+        ]);
+        let parsed = parse_unity_pck_entries(&pck).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, "Scenario-ja-0101.tsv");
+
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("Sample_Data");
+        let sa = data_dir.join("StreamingAssets");
+        std::fs::create_dir_all(&sa).unwrap();
+        std::fs::write(data_dir.join("globalgamemanagers"), b"stub").unwrap();
+        std::fs::write(sa.join("Database.pck.bytes"), &pck).unwrap();
+
+        let res =
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+        assert_eq!(res.engine_id, "unity");
+        assert_eq!(res.status, ScanStatus::Supported);
+        assert_eq!(res.detected_language, DetectedLanguage::Mixed);
+        assert!(res.jp_chars_no_punct > 0);
+        assert!(res.cn_chars_no_punct > 0);
+        assert!(res.samples.iter().any(|s| s.contains("朝の光が部屋に差し込む")));
+        assert!(res.notes.iter().any(|n| n.starts_with("Unity ja (primary):")));
+        assert!(res.notes.iter().any(|n| n.starts_with("Unity zh_cn:")));
+
+        // 2. AES-CBC encrypted (16-byte aligned non-UTF-8) Database.pck.bytes reports EncryptedUnsupported
+        let tmp_enc = TempDir::new().unwrap();
+        let data_enc = tmp_enc.path().join("Enc_Data");
+        let sa_enc = data_enc.join("StreamingAssets");
+        std::fs::create_dir_all(&sa_enc).unwrap();
+        std::fs::write(data_enc.join("globalgamemanagers"), b"stub").unwrap();
+        let cipher = [0xFFu8, 0x80, 0xFE, 0x91, 0xA2, 0xB3, 0xC4, 0xD5, 0xE6, 0xF7, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD];
+        let enc_pck = build_unity_pck(&[
+            ("Scenario-ja-0101.tsv", &cipher),
+            ("Scenario-zh-CN-0101.tsv", &cipher),
+        ]);
+        std::fs::write(sa_enc.join("Database.pck.bytes"), &enc_pck).unwrap();
+
+        let res_enc =
+            scan_game_dir_with_options(tmp_enc.path(), &ScanOptions { sample_count: 5 }).unwrap();
+        assert_eq!(res_enc.engine_id, "unity");
+        assert_eq!(res_enc.status, ScanStatus::EncryptedUnsupported);
+        assert_eq!(res_enc.files_encrypted_skipped, 2);
+        assert!(res_enc.notes.iter().any(|n| n.contains("ja=1, zh_cn=1")));
+    }
+
+    #[test]
+    fn test_lightvn_mcdat_xor_csv_and_inline_scripts() {
+        // Round-trip XOR across small (<100), overlapping (104), and large (>250) buffers
+        for len in [10usize, 59, 104, 300] {
+            let plain: Vec<u8> = (0..len).map(|i| b'A' + (i % 26) as u8).collect();
+            let enc = decrypt_mcdat(&plain);
+            assert_ne!(enc, plain);
+            assert_eq!(decrypt_mcdat(&enc), plain);
+        }
+
+        // Ruby tag stripping + literal escaped angle brackets
+        assert_eq!(
+            clean_lightvn_text("「森の<ruby あさつゆ>朝露</>に濡れた<光\\>」\\n次の行。"),
+            "「森の朝露に濡れた<光>」 次の行。"
+        );
+
+        // Build synthetic packed Light.vn game with Data/_/*.mcdat
+        let tmp = TempDir::new().unwrap();
+        let mcdat_dir = tmp.path().join("Data").join("_");
+        std::fs::create_dir_all(&mcdat_dir).unwrap();
+
+        let main_csv = "\
+jpn,chn,kor\r\n\
+「<ruby はくぼ>薄暮</>の光が窓辺を照らす。」,「薄暮的光辉照亮窗边。」,「어스름 빛이 창가를 비춘다.」\r\n\
+「一緒に先へ進もう。」,「我们一起继续前进吧。」,「함께 앞으로 나아가자.」\r\n";
+        let dup_csv = main_csv;
+        let test_csv = "\
+jpn,chn,kor\r\n\
+「CSV1行めの、試験の文章です」\\nこれは試験用文字列です。,,\r\n\
+「CSV2行めの、試験の文章です」\\nこれは試験用文字列です。,,\r\n";
+        let name_csv = "num,jpn,chn,kor\r\n0,Alice,爱丽丝,앨리스\r\n";
+
+        std::fs::write(mcdat_dir.join("10.mcdat"), decrypt_mcdat(main_csv.as_bytes())).unwrap();
+        std::fs::write(mcdat_dir.join("11.mcdat"), decrypt_mcdat(dup_csv.as_bytes())).unwrap();
+        std::fs::write(mcdat_dir.join("12.mcdat"), decrypt_mcdat(test_csv.as_bytes())).unwrap();
+        std::fs::write(mcdat_dir.join("13.mcdat"), decrypt_mcdat(name_csv.as_bytes())).unwrap();
+
+        let res =
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+        assert_eq!(res.engine_id, "lightvn");
+        assert_eq!(res.status, ScanStatus::Supported);
+        assert_eq!(res.detected_language, DetectedLanguage::Mixed);
+        assert_eq!(res.files_scanned, 1); // deduped 11.mcdat, skipped test 12.mcdat & num 13.mcdat
+        assert_eq!(res.line_count, 2);
+        assert!(res.samples[0].contains("薄暮の光が窓辺を照らす"));
+        assert!(res.jp_chars_no_punct > 0);
+        assert!(res.cn_chars_no_punct > 0);
+        assert!(res.notes.iter().any(|n| n.starts_with("Light.vn ja (primary):")));
+        assert!(res.notes.iter().any(|n| n.starts_with("Light.vn zh_cn:")));
+        assert!(res.notes.iter().any(|n| n.starts_with("Light.vn ko:")));
+    }
+
+    #[test]
+    fn test_systemsoft_sd_parser_and_backup_exclusion() {
+        let mut sd = vec![0x02, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let push_msg = |buf: &mut Vec<u8>, fid: u16, lno: u16, id: u32, spk: &str, lines: &[&str]| {
+            buf.push(0x0F);
+            buf.extend_from_slice(&fid.to_le_bytes());
+            buf.extend_from_slice(&lno.to_le_bytes());
+            buf.extend_from_slice(&id.to_le_bytes());
+            buf.extend_from_slice(&id.to_le_bytes());
+            let (spk_b, _, _) = encoding_rs::SHIFT_JIS.encode(spk);
+            buf.extend_from_slice(&spk_b);
+            buf.push(0);
+            buf.push(lines.len() as u8);
+            for ln in lines {
+                let (ln_b, _, _) = encoding_rs::SHIFT_JIS.encode(ln);
+                buf.extend_from_slice(&ln_b);
+                buf.push(0);
+            }
+        };
+
+        push_msg(
+            &mut sd,
+            1,
+            10,
+            1,
+            "信長",
+            &["「天下布武の道はここから始ま", "るのだ！」　　"],
+        );
+        push_msg(&mut sd, 1, 20, 2, "", &["夜風が城下町を静かに吹き抜けた。"]);
+
+        let direct = extract_sd_dialogue_lines(&sd, 64);
+        assert_eq!(direct.len(), 2);
+        assert_eq!(direct[0], "「天下布武の道はここから始まるのだ！」");
+        assert_eq!(direct[1], "夜風が城下町を静かに吹き抜けた。");
+
+        let tmp = TempDir::new().unwrap();
+        let main_dir = tmp.path().join("main");
+        let patch_backup_dir = tmp.path().join("中文补丁").join("main");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        std::fs::create_dir_all(&patch_backup_dir).unwrap();
+        std::fs::write(main_dir.join("main.sd"), &sd).unwrap();
+        std::fs::write(main_dir.join("main.sfn"), vec![0u8; 64 * 4]).unwrap();
+        // Backup patch copy must NOT be double-counted
+        std::fs::write(patch_backup_dir.join("main.sd"), &sd).unwrap();
+        std::fs::write(patch_backup_dir.join("main.sfn"), vec![0u8; 64 * 4]).unwrap();
+
+        let res =
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+        assert_eq!(res.engine_id, "systemsoft");
+        assert_eq!(res.status, ScanStatus::Supported);
+        assert_eq!(res.detected_language, DetectedLanguage::Japanese);
+        assert_eq!(res.files_scanned, 1);
+        assert_eq!(res.line_count, 2);
+    }
+
+    fn build_synthetic_3ds_rom(no_crypto: bool, map_payload: &[u8]) -> Vec<u8> {
+        let mut rom = vec![0u8; 0x8000];
+        // NCSD header at 0x000
+        rom[0x100..0x104].copy_from_slice(b"NCSD");
+        // Partition 0 at offset 0x2000 (unit 0x10), size 0x6000 (unit 0x30)
+        rom[0x120..0x124].copy_from_slice(&0x10u32.to_le_bytes());
+        rom[0x124..0x128].copy_from_slice(&0x30u32.to_le_bytes());
+
+        // NCCH header at 0x2000
+        let p0 = 0x2000usize;
+        rom[p0 + 0x100..p0 + 0x104].copy_from_slice(b"NCCH");
+        rom[p0 + 0x150..p0 + 0x15A].copy_from_slice(b"CTR-P-TEST");
+        if no_crypto {
+            rom[p0 + 0x18F] = 0x04;
+        }
+        // RomFS at relative offset 0x1000 (unit 0x08), size 0x5000 (unit 0x28)
+        rom[p0 + 0x1B0..p0 + 0x1B4].copy_from_slice(&0x08u32.to_le_bytes());
+        rom[p0 + 0x1B4..p0 + 0x1B8].copy_from_slice(&0x28u32.to_le_bytes());
+
+        // IVFC header at 0x3000
+        let romfs = p0 + 0x1000;
+        rom[romfs..romfs + 4].copy_from_slice(b"IVFC");
+        rom[romfs + 8..romfs + 12].copy_from_slice(&0x20u32.to_le_bytes());
+        rom[romfs + 0x4C..romfs + 0x50].copy_from_slice(&12u32.to_le_bytes()); // blk 4096
+
+        // RomFS Level 3 header at romfs + 0x1000 = 0x4000
+        let l3 = romfs + 0x1000;
+        // Directory metadata: root ("") -> child_dir at 0x18 ("map") -> child_file at 0 ("map_01.bin")
+        let mut dm = Vec::new();
+        // Root dir entry (24 bytes)
+        dm.extend_from_slice(&0u32.to_le_bytes()); // parent
+        dm.extend_from_slice(&u32::MAX.to_le_bytes()); // sibling
+        dm.extend_from_slice(&24u32.to_le_bytes()); // child_dir = 24
+        dm.extend_from_slice(&u32::MAX.to_le_bytes()); // child_file
+        dm.extend_from_slice(&u32::MAX.to_le_bytes()); // hash next
+        dm.extend_from_slice(&0u32.to_le_bytes()); // name len = 0
+        // "map" dir entry at offset 24
+        let map_u16: Vec<u8> = "map".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        dm.extend_from_slice(&0u32.to_le_bytes()); // parent
+        dm.extend_from_slice(&u32::MAX.to_le_bytes()); // sibling
+        dm.extend_from_slice(&u32::MAX.to_le_bytes()); // child_dir
+        dm.extend_from_slice(&0u32.to_le_bytes()); // child_file = 0
+        dm.extend_from_slice(&u32::MAX.to_le_bytes()); // hash next
+        dm.extend_from_slice(&(map_u16.len() as u32).to_le_bytes());
+        dm.extend_from_slice(&map_u16);
+        while dm.len() % 4 != 0 {
+            dm.push(0);
+        }
+
+        // File metadata: "map_01.bin" at data offset 0
+        let mut fm = Vec::new();
+        let fname_u16: Vec<u8> = "map_01.bin"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        fm.extend_from_slice(&24u32.to_le_bytes()); // parent dir
+        fm.extend_from_slice(&u32::MAX.to_le_bytes()); // sibling
+        fm.extend_from_slice(&0u64.to_le_bytes()); // data offset = 0
+        fm.extend_from_slice(&(map_payload.len() as u64).to_le_bytes()); // data size
+        fm.extend_from_slice(&u32::MAX.to_le_bytes()); // hash next
+        fm.extend_from_slice(&(fname_u16.len() as u32).to_le_bytes());
+        fm.extend_from_slice(&fname_u16);
+
+        let dm_off = 0x40u32;
+        let fm_off = 0x100u32;
+        let data_off = 0x200u32;
+
+        rom[l3..l3 + 4].copy_from_slice(&0x28u32.to_le_bytes());
+        rom[l3 + 12..l3 + 16].copy_from_slice(&dm_off.to_le_bytes());
+        rom[l3 + 16..l3 + 20].copy_from_slice(&(dm.len() as u32).to_le_bytes());
+        rom[l3 + 28..l3 + 32].copy_from_slice(&fm_off.to_le_bytes());
+        rom[l3 + 32..l3 + 36].copy_from_slice(&(fm.len() as u32).to_le_bytes());
+        rom[l3 + 36..l3 + 40].copy_from_slice(&data_off.to_le_bytes());
+
+        rom[l3 + dm_off as usize..l3 + dm_off as usize + dm.len()].copy_from_slice(&dm);
+        rom[l3 + fm_off as usize..l3 + fm_off as usize + fm.len()].copy_from_slice(&fm);
+        let payload_start = l3 + data_off as usize;
+        if payload_start + map_payload.len() > rom.len() {
+            rom.resize(payload_start + map_payload.len(), 0);
+        }
+        rom[payload_start..payload_start + map_payload.len()].copy_from_slice(map_payload);
+        rom
+    }
+
+    #[test]
+    fn test_nintendo3ds_decrypted_sscr_and_encrypted_rom() {
+        assert_eq!(
+            clean_3ds_dialogue_line("無事に階段を見つけた<player/>。\n戻ろう。"),
+            "無事に階段を見つけた。 戻ろう。"
+        );
+        assert!(clean_3ds_dialogue_line("**** デバッグ ****").is_empty());
+        assert!(clean_3ds_dialogue_line("凍結レベル： %d").is_empty());
+
+        // Build synthetic SSCR binary script and gzip-compress it
+        let mut sscr = vec![0u8; 0x30];
+        sscr[0..4].copy_from_slice(b"SSCR");
+        let str_off = sscr.len() as u32;
+        sscr.extend_from_slice("無事に次の階層を見つけた<player/>。\0".as_bytes());
+        sscr.extend_from_slice("「さあ、街へ戻って報告しよう！」\0".as_bytes());
+        sscr.extend_from_slice("**** カーソル位置 ****\0".as_bytes());
+        let str_end = sscr.len() as u32;
+        sscr[0x18..0x1C].copy_from_slice(&str_off.to_le_bytes());
+        sscr[0x20..0x24].copy_from_slice(&str_end.to_le_bytes());
+
+        assert_eq!(extract_sscr_dialogue_lines(&sscr).unwrap().len(), 2);
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&sscr).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+
+        let rom_bytes = build_synthetic_3ds_rom(true, &gz_bytes);
+        let tmp = TempDir::new().unwrap();
+        let rom_path = tmp.path().join("sample_game.3ds");
+        std::fs::write(&rom_path, &rom_bytes).unwrap();
+
+        // Scan by folder AND directly by ROM path
+        let res_dir =
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+        assert_eq!(res_dir.engine_id, "nintendo3ds");
+        assert_eq!(res_dir.status, ScanStatus::Supported);
+        assert_eq!(res_dir.detected_language, DetectedLanguage::Japanese);
+        assert_eq!(res_dir.line_count, 2);
+
+        let res_file =
+            scan_game_dir_with_options(&rom_path, &ScanOptions { sample_count: 5 }).unwrap();
+        assert_eq!(res_file.engine_id, "nintendo3ds");
+        assert_eq!(res_file.total_chars_no_punct, res_dir.total_chars_no_punct);
+
+        // Encrypted ROM (NoCrypto = false) cleanly reports EncryptedUnsupported
+        let tmp_enc = TempDir::new().unwrap();
+        let enc_rom = build_synthetic_3ds_rom(false, &gz_bytes);
+        std::fs::write(tmp_enc.path().join("encrypted.3ds"), &enc_rom).unwrap();
+        let res_enc =
+            scan_game_dir_with_options(tmp_enc.path(), &ScanOptions { sample_count: 5 }).unwrap();
+        assert_eq!(res_enc.engine_id, "nintendo3ds");
+        assert_eq!(res_enc.status, ScanStatus::EncryptedUnsupported);
     }
 }
