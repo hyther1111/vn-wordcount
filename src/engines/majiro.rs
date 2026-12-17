@@ -5,7 +5,8 @@
 //! ldstr) to extract clean dialogue while excluding asset tokens and speaker-only labels.
 
 use crate::count::{
-    clean_dialogue_line, detect_legacy_encoding_for_corpus, is_cjk, TextCounter,
+    clean_dialogue_line, decode_bytes, detect_legacy_encoding_for_corpus, is_cjk,
+    is_likely_dialogue, EncodingHint, TextCounter,
 };
 use crate::engines::EngineScanner;
 use crate::{is_ignored_dir_name, EngineConfidence, ScanError, ScanOptions, ScanResult, ScanStatus};
@@ -50,6 +51,80 @@ impl EngineScanner for MajiroScanner {
         let mut counter = TextCounter::new();
         let mut files_scanned = 0usize;
         let mut archives_used = 0usize;
+
+        // First check Enigma Virtual Box (`EVB\0`) containers (e.g. `*_cn.exe`) for localized
+        // `#txt/*.txt` translation tables (UTF-16LE / UTF-8). If present with substantial dialogue,
+        // prefer them cleanly over the base Japanese `.mjo` archives.
+        let mut evb_txt_counter = TextCounter::new();
+        let mut evb_txt_files = 0usize;
+        let mut evb_txt_containers = 0usize;
+        let mut seen_txt_fps: HashSet<(String, usize, u64)> = HashSet::new();
+        for evb_path in crate::engines::evb::find_evb_containers(game_dir, 2) {
+            let Ok(mut ef) = File::open(&evb_path) else {
+                continue;
+            };
+            let Some(entries) = crate::engines::evb::read_evb_entries(&mut ef) else {
+                continue;
+            };
+            let mut this_hits = 0usize;
+            for entry in entries {
+                let path_lower = entry.path.to_ascii_lowercase();
+                let fname = entry.file_name().to_ascii_lowercase();
+                if !fname.ends_with(".txt")
+                    || (!path_lower.contains("#txt/") && !path_lower.contains("/txt/"))
+                {
+                    continue;
+                }
+                let pseudo_mjo = format!("{}.mjo", fname.trim_end_matches(".txt"));
+                if !is_story_mjo_name(&pseudo_mjo) {
+                    continue;
+                }
+                let Some(raw) = crate::engines::evb::read_evb_entry_bytes(&mut ef, &entry) else {
+                    continue;
+                };
+                if raw.is_empty() {
+                    continue;
+                }
+                let fp = (fname, raw.len(), fnv1a_bytes(&raw));
+                if !seen_txt_fps.insert(fp) {
+                    continue;
+                }
+                let text = decode_bytes(&raw, EncodingHint::Auto);
+                let before = evb_txt_counter.line_count;
+                emit_majiro_evb_txt_dialogue(&text, &mut evb_txt_counter);
+                if evb_txt_counter.line_count > before {
+                    evb_txt_files += 1;
+                    this_hits += 1;
+                }
+            }
+            if this_hits > 0 {
+                evb_txt_containers += 1;
+                let rel = evb_path
+                    .strip_prefix(game_dir)
+                    .unwrap_or(&evb_path)
+                    .to_string_lossy()
+                    .into_owned();
+                notes.push(format!("{rel} (EVB): scanned {this_hits} localized #txt scripts"));
+            }
+        }
+
+        if evb_txt_counter.total_chars_no_punct >= 500 {
+            notes.push(format!(
+                "Used localized EVB #txt scripts from {evb_txt_containers} container(s) (overrides base .mjo)"
+            ));
+            return Ok(ScanResult::from_counter(
+                game_dir,
+                self.id(),
+                self.display_name(),
+                ScanStatus::Supported,
+                evb_txt_files,
+                0,
+                &evb_txt_counter,
+                opts,
+                notes,
+            ));
+        }
+        notes.clear();
 
         // Deduplicate byte-identical `.mjo` scripts shared across anthology subfolders
         // (e.g., Narcissu 10th Anniversary episodes shipping shared template scripts).
@@ -562,6 +637,9 @@ fn is_story_mjo_name(name: &str) -> bool {
         stem,
         "menu"
             | "start"
+            | "console"
+            | "loadsave"
+            | "pausemenu"
             | "gaizi"
             | "usertrans"
             | "config"
@@ -585,6 +663,41 @@ fn is_story_mjo_name(name: &str) -> bool {
         return false;
     }
     true
+}
+
+fn emit_majiro_evb_txt_dialogue(text: &str, counter: &mut TextCounter) {
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with("//") {
+            continue;
+        }
+        // Replace Majiro literal `\n` linebreaks with space before standard dialogue cleanup
+        let normalized = trimmed.replace("\\n", " ");
+        let cleaned = clean_dialogue_line(&normalized);
+        if cleaned.is_empty() || !cleaned.chars().any(is_cjk) || !is_likely_dialogue(&cleaned) {
+            continue;
+        }
+        // Skip bare short unpunctuated speaker labels immediately preceding a quoted line (`「...」`)
+        let char_cnt = cleaned.chars().count();
+        let has_punct = cleaned.chars().any(|c| {
+            matches!(
+                c,
+                '。' | '、' | '，' | '！' | '？' | '…' | '「' | '」' | '『' | '』' | '“' | '”'
+                    | '—' | '―' | '－'
+            )
+        });
+        if !has_punct && char_cnt <= 6 {
+            let next_is_quote = lines.get(idx + 1).is_some_and(|n| {
+                let t = n.trim_start();
+                t.starts_with('「') || t.starts_with('『') || t.starts_with('“')
+            });
+            if next_is_quote {
+                continue;
+            }
+        }
+        counter.push_line(&cleaned);
+    }
 }
 
 fn fnv1a_bytes(data: &[u8]) -> u64 {

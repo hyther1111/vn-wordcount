@@ -94,8 +94,10 @@ impl EngineScanner for FvpScanner {
 }
 
 /// Find the canonical `.hcb` file in `game_dir`.
-/// Prefers non-dot-prefixed `.hcb` files (avoiding double-counting when a loader keeps
-/// both `irohika.hcb` and `.irohika.hcb` side by side).
+/// When both a normal `foo.hcb` and a hidden dotfile `.foo.hcb` exist (e.g., `FVPKernel.dll`
+/// Chinese translation loaders keeping the original JP `foo.hcb` alongside patched `.foo.hcb`),
+/// prefer the hidden `.hcb` if it decodes as Chinese (GB18030/Big5) while the normal `.hcb` is
+/// Shift-JIS; otherwise prefer the non-dot-prefixed `.hcb` to avoid double-counting.
 fn find_primary_hcb(game_dir: &Path) -> Option<PathBuf> {
     let Ok(rd) = std::fs::read_dir(game_dir) else {
         return None;
@@ -129,7 +131,34 @@ fn find_primary_hcb(game_dir: &Path) -> Option<PathBuf> {
 
     normal.sort();
     hidden.sort();
+
+    if let (Some(norm_p), Some(hid_p)) = (normal.first(), hidden.first()) {
+        if hcb_looks_chinese(hid_p) && !hcb_looks_chinese(norm_p) {
+            return Some(hid_p.clone());
+        }
+    }
+
     normal.into_iter().next().or_else(|| hidden.into_iter().next())
+}
+
+fn hcb_looks_chinese(path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok((raw_strings, _)) = parse_fvp_hcb_strings(&bytes) else {
+        return false;
+    };
+    let sample_refs: Vec<&[u8]> = raw_strings
+        .iter()
+        .filter(|s| s.iter().any(|&b| b >= 0x80))
+        .take(400)
+        .map(|v| v.as_slice())
+        .collect();
+    if sample_refs.is_empty() {
+        return false;
+    }
+    let enc = detect_legacy_encoding_for_corpus(&sample_refs);
+    enc == encoding_rs::GB18030 || enc == encoding_rs::BIG5
 }
 
 fn is_valid_hcb_header(path: &Path) -> bool {

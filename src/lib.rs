@@ -335,6 +335,12 @@ fn is_runtime_cn_patch_indicator_filename(name: &str) -> bool {
         || (lower.ends_with(".xmoe") && lower.len() > ".xmoe".len())
         || lower == "word.mai"
         || lower == "kdays.dll"
+        || lower == "zodgame.dll"
+        || lower == "cht_hook.ini"
+        || lower == "fvpkernel.dll"
+        || lower == "sakurachs.exe"
+        || (lower.ends_with("_patch.dll") && lower.len() > "_patch.dll".len())
+        || (lower.ends_with("-chs.dat") && lower.len() > "-chs.dat".len())
         || (lower.ends_with("_chs.exe") && lower.len() > "_chs.exe".len())
         || (lower.ends_with("_cn.exe") && lower.len() > "_cn.exe".len())
         || (lower.ends_with("_chs.dll") && lower.len() > "_chs.dll".len())

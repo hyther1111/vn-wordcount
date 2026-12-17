@@ -11,6 +11,7 @@ pub mod debonosu;
 pub mod entis;
 pub mod escude;
 pub mod eushully;
+pub mod evb;
 pub mod fingerprint;
 pub mod fvp;
 pub mod kirikiri;

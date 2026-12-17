@@ -13,7 +13,8 @@
 //! - Loose or archived plaintext `.txt`/`.csv`/`.tsv`/`.json`/`.scn`/`.ks` scripts
 
 use crate::count::{
-    clean_dialogue_line, decode_bytes, is_cjk, is_likely_dialogue, EncodingHint, TextCounter,
+    clean_dialogue_line, decode_bytes, is_cjk, is_likely_dialogue, DetectedLanguage, EncodingHint,
+    TextCounter,
 };
 use crate::engines::EngineScanner;
 use crate::{is_ignored_dir_name, EngineConfidence, ScanError, ScanOptions, ScanResult, ScanStatus};
@@ -73,16 +74,17 @@ impl EngineScanner for PsVitaScanner {
         let mut scanned_cat_names: HashSet<String> = HashSet::new();
         let mut loose_cat_files = 0usize;
         let mut loose_cat_scripts = 0usize;
-        let mut font_remapped_loose_skipped = 0usize;
+        let mut font_remapped_loose_paths: Vec<PathBuf> = Vec::new();
         let mut cpk_cat_files = 0usize;
         let mut cpk_cat_scripts = 0usize;
         let mut cpk_plain_files = 0usize;
         let mut loose_plain_files = 0usize;
         let mut cpk_names_used: Vec<String> = Vec::new();
 
-        // 1. Check loose `.cat` scenario containers first (Vita filesystem override precedence),
-        //    skipping custom bitmap-font-remapped Shift-JIS patches whose dialogue bytes map
-        //    through an external `.gxt` font atlas rather than Unicode/Shift-JIS.
+        // 1. Check loose `.cat` scenario containers first (Vita filesystem override precedence).
+        //    If a loose `.cat` uses a custom bitmap-font-remapped Shift-JIS patch (`font0.gxt`
+        //    atlas), record it for geometric glyph counting while still scanning clean original
+        //    scripts from `.cpk` for readable samples and base-language counts.
         for cat_path in find_loose_script_cats(game_dir) {
             let Ok(meta) = std::fs::metadata(&cat_path) else {
                 continue;
@@ -98,7 +100,7 @@ impl EngineScanner for PsVitaScanner {
                 continue;
             }
             if is_font_remapped_sjis_cat(&subfiles) {
-                font_remapped_loose_skipped += 1;
+                font_remapped_loose_paths.push(cat_path);
                 continue;
             }
             let mut file_scripts = 0usize;
@@ -224,13 +226,32 @@ impl EngineScanner for PsVitaScanner {
             .map(|id| format!(" ({id})"))
             .unwrap_or_default();
 
-        if font_remapped_loose_skipped > 0 {
+        // If font-remapped loose `.cat` patch files were found alongside a Vita GXT bitmap font
+        // atlas (`font0.gxt` + `JIS_LEVEL2_filter.txt`), count the exact remapped Chinese glyphs
+        // using pure geometric punctuation detection on the BC3 alpha tiles!
+        let remapped_cn_counts = if !font_remapped_loose_paths.is_empty() {
+            count_font_remapped_cat_patch(game_dir, &font_remapped_loose_paths)
+        } else {
+            None
+        };
+
+        if let Some(ref cn) = remapped_cn_counts {
             notes.push(format!(
-                "Skipped {font_remapped_loose_skipped} loose font-remapped Shift-JIS override .cat files (custom bitmap font atlas); scanned clean original scripts from archive"
+                "Counted {} loose bitmap-font-remapped Chinese .cat overrides via font0.gxt geometry ({} punctuation/space slots filtered): {} chars ({} unique, {} lines)",
+                font_remapped_loose_paths.len(),
+                cn.punct_slots_detected,
+                cn.total_chars_no_punct,
+                cn.unique_chars_no_punct,
+                cn.line_count
+            ));
+        } else if !font_remapped_loose_paths.is_empty() {
+            notes.push(format!(
+                "Skipped {} loose font-remapped Shift-JIS override .cat files (custom bitmap font atlas); scanned clean original scripts from archive",
+                font_remapped_loose_paths.len()
             ));
         }
 
-        if counter.total_chars_no_punct == 0 {
+        if counter.total_chars_no_punct == 0 && remapped_cn_counts.is_none() {
             let mut res = ScanResult::empty(
                 game_dir,
                 self.id(),
@@ -268,6 +289,45 @@ impl EngineScanner for PsVitaScanner {
                 "Parsed {} plaintext PS Vita script files",
                 cpk_plain_files + loose_plain_files
             ));
+        }
+
+        if let Some(cn) = remapped_cn_counts {
+            let jp_total = counter.total_chars_no_punct;
+            let jp_unique = counter.unique_chars_no_punct;
+            if jp_total > 0 {
+                notes.push(format!(
+                    "PS Vita original JP (CPK): {jp_total} chars, {jp_unique} unique, {} lines (samples taken from readable JP archive)",
+                    counter.line_count
+                ));
+            }
+            let mut res = ScanResult::from_counter(
+                game_dir,
+                self.id(),
+                self.display_name(),
+                ScanStatus::Supported,
+                font_remapped_loose_paths.len(),
+                0,
+                &counter,
+                opts,
+                notes,
+            );
+            // Primary metrics reflect the active loose Chinese bitmap-font translation patch;
+            // readable dialogue samples remain from the original CPK script (no mojibake).
+            res.total_chars_all = cn.total_chars_all;
+            res.total_chars_no_punct = cn.total_chars_no_punct;
+            res.unique_chars_no_punct = cn.unique_chars_no_punct;
+            res.line_count = cn.line_count;
+            res.unique_line_count = cn.unique_line_count;
+            res.cn_chars_no_punct = cn.total_chars_no_punct;
+            res.unique_cn_chars_no_punct = cn.unique_chars_no_punct;
+            res.jp_chars_no_punct = jp_total;
+            res.unique_jp_chars_no_punct = jp_unique;
+            res.detected_language = if jp_total > 0 {
+                DetectedLanguage::Mixed
+            } else {
+                DetectedLanguage::Chinese
+            };
+            return Ok(res);
         }
 
         Ok(ScanResult::from_counter(
@@ -1211,4 +1271,363 @@ fn collect_vita_json_strings(val: &serde_json::Value, out: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+// ---------------------------------------------------------------------------
+// Vita GXT (BC3/DXT5) Bitmap Font Atlas Geometric Punctuation Classifier
+// ---------------------------------------------------------------------------
+
+struct RemappedFontCounts {
+    total_chars_all: u64,
+    total_chars_no_punct: u64,
+    unique_chars_no_punct: u64,
+    line_count: u64,
+    unique_line_count: u64,
+    punct_slots_detected: usize,
+}
+
+/// Count characters in bitmap-font-remapped Shift-JIS `.cat` translation patches by pairing
+/// `JIS_LEVEL2_filter.txt` with `font0.gxt` (512x512 BC3/DXT5 swizzled glyph pages) and
+/// classifying remapped punctuation/space glyphs purely by alpha pixel geometry (no OCR).
+fn count_font_remapped_cat_patch(
+    game_dir: &Path,
+    cat_paths: &[PathBuf],
+) -> Option<RemappedFontCounts> {
+    let font_dir = game_dir.join("romdata").join("font");
+    let gxt_path = font_dir.join("font0.gxt");
+    let filter_path = font_dir.join("JIS_LEVEL2_filter.txt");
+    if !gxt_path.is_file() || !filter_path.is_file() {
+        return None;
+    }
+
+    let filter_raw = std::fs::read(&filter_path).ok()?;
+    let gxt_raw = std::fs::read(&gxt_path).ok()?;
+    let mut atlas = VitaGxtBc3Atlas::parse(&gxt_raw, &filter_raw)?;
+
+    let mut punct_cache: std::collections::HashMap<u16, bool> = std::collections::HashMap::new();
+    let mut seen_lines: HashSet<Vec<u8>> = HashSet::new();
+    let mut total_chars_all: u64 = 0;
+    let mut total_chars_no_punct: u64 = 0;
+    let mut unique_chars_no_punct: u64 = 0;
+    let mut line_count: u64 = 0;
+    let mut unique_line_count: u64 = 0;
+
+    for cat_path in cat_paths {
+        let Ok(raw) = std::fs::read(cat_path) else {
+            continue;
+        };
+        for sub in extract_cat_subfiles(&raw) {
+            for raw_dlg in extract_raw_bracket_dialogue_slices(sub) {
+                let cleaned_bytes = strip_vita_tags_raw_sjis(&raw_dlg);
+                if cleaned_bytes.is_empty() {
+                    continue;
+                }
+                let mut line_all: u64 = 0;
+                let mut line_np: u64 = 0;
+                let mut i = 0usize;
+                while i < cleaned_bytes.len() {
+                    let b1 = cleaned_bytes[i];
+                    if ((0x81..=0x9F).contains(&b1) || (0xE0..=0xFC).contains(&b1))
+                        && i + 1 < cleaned_bytes.len()
+                    {
+                        let b2 = cleaned_bytes[i + 1];
+                        let code = u16::from_be_bytes([b1, b2]);
+                        i += 2;
+                        // Skip fullwidth space `0x8140`
+                        if code == 0x8140 {
+                            continue;
+                        }
+                        line_all += 1;
+                        let is_punct = if b1 >= 0x98 {
+                            *punct_cache
+                                .entry(code)
+                                .or_insert_with(|| atlas.is_slot_punct(code))
+                        } else if b1 == 0x81 {
+                            true
+                        } else {
+                            false
+                        };
+                        if !is_punct {
+                            line_np += 1;
+                        }
+                    } else {
+                        i += 1;
+                        if b1.is_ascii_whitespace() || b1.is_ascii_control() {
+                            continue;
+                        }
+                        line_all += 1;
+                        if !b1.is_ascii_punctuation() {
+                            line_np += 1;
+                        }
+                    }
+                }
+                if line_all == 0 {
+                    continue;
+                }
+                line_count += 1;
+                total_chars_all += line_all;
+                total_chars_no_punct += line_np;
+                if line_np <= 6 || seen_lines.insert(cleaned_bytes) {
+                    unique_chars_no_punct += line_np;
+                    unique_line_count += 1;
+                }
+            }
+        }
+    }
+
+    if total_chars_no_punct == 0 {
+        return None;
+    }
+
+    let punct_slots_detected = punct_cache.values().filter(|&&v| v).count();
+    Some(RemappedFontCounts {
+        total_chars_all,
+        total_chars_no_punct,
+        unique_chars_no_punct,
+        line_count,
+        unique_line_count,
+        punct_slots_detected,
+    })
+}
+
+fn extract_raw_bracket_dialogue_slices(sub: &[u8]) -> Vec<&[u8]> {
+    // `[台詞：` = 5B 91 E4 8E 8C 81 46 ; `[選択肢ワード：` = 5B 91 49 91 F0 8E 88 83 8F 81 5B 83 68 81 46
+    const DIALOGUE_MARKER: &[u8] = &[0x5B, 0x91, 0xE4, 0x8E, 0x8C, 0x81, 0x46];
+    const CHOICE_MARKER: &[u8] = &[
+        0x5B, 0x91, 0x49, 0x91, 0xF0, 0x8E, 0x88, 0x83, 0x8F, 0x81, 0x5B, 0x83, 0x68, 0x81, 0x46,
+    ];
+    const FULLWIDTH_COLON: &[u8] = &[0x81, 0x46];
+
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < sub.len() {
+        let next_open = match memchr::memchr(b'[', &sub[pos..]) {
+            Some(rel) => pos + rel,
+            None => break,
+        };
+        // Find matching `]` respecting Shift-JIS double-byte sequences
+        let mut end = next_open + 1;
+        let mut found = false;
+        while end < sub.len() {
+            let b = sub[end];
+            if b == b']' {
+                found = true;
+                break;
+            }
+            if ((0x81..=0x9F).contains(&b) || (0xE0..=0xFC).contains(&b)) && end + 1 < sub.len() {
+                end += 2;
+            } else {
+                end += 1;
+            }
+        }
+        if !found {
+            break;
+        }
+        let full = &sub[next_open..end];
+        pos = end + 1;
+
+        if let Some(body) = full.strip_prefix(DIALOGUE_MARKER) {
+            if let Some(sp_sep) = find_subslice(body, FULLWIDTH_COLON) {
+                let rest = &body[sp_sep + 2..];
+                let dlg = match find_subslice(rest, FULLWIDTH_COLON) {
+                    Some(v) => &rest[..v],
+                    None => rest,
+                };
+                out.push(dlg);
+            }
+        } else if let Some(choice) = full.strip_prefix(CHOICE_MARKER) {
+            out.push(choice);
+        }
+    }
+    out
+}
+
+fn strip_vita_tags_raw_sjis(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        let b = raw[i];
+        if b == b'<' {
+            if let Some(rel_end) = memchr::memchr(b'>', &raw[i + 1..raw.len().min(i + 20)]) {
+                let inner = &raw[i + 1..i + 1 + rel_end];
+                if inner.starts_with(b"c") || inner == b"/c" {
+                    i += rel_end + 2;
+                    continue;
+                }
+            }
+        }
+        if ((0x81..=0x9F).contains(&b) || (0xE0..=0xFC).contains(&b)) && i + 1 < raw.len() {
+            let b2 = raw[i + 1];
+            if !(b == 0x81 && b2 == 0x40) {
+                out.push(b);
+                out.push(b2);
+            }
+            i += 2;
+        } else {
+            if !b.is_ascii_whitespace() && !b.is_ascii_control() {
+                out.push(b);
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Pure-Rust Sony PlayStation Vita `GXT` (`512x512` `UBC3`/DXT5 swizzled) font atlas reader.
+pub struct VitaGxtBc3Atlas<'a> {
+    gxt: &'a [u8],
+    page_offsets: Vec<usize>,
+    slot_map: std::collections::HashMap<u16, usize>,
+    decoded_pages: std::collections::HashMap<usize, Vec<u8>>,
+}
+
+impl<'a> VitaGxtBc3Atlas<'a> {
+    pub fn parse(gxt: &'a [u8], jis_filter: &[u8]) -> Option<Self> {
+        if gxt.len() < 32 || &gxt[0..4] != b"GXT\0" {
+            return None;
+        }
+        let num_tex = u32::from_le_bytes(gxt[8..12].try_into().ok()?) as usize;
+        if num_tex < 2 || num_tex > 128 || 32 + num_tex * 32 > gxt.len() {
+            return None;
+        }
+
+        let mut page_offsets = Vec::with_capacity(num_tex);
+        for i in 0..num_tex {
+            let base = 32 + i * 32;
+            let off = u32::from_le_bytes(gxt[base..base + 4].try_into().ok()?) as usize;
+            let sz = u32::from_le_bytes(gxt[base + 4..base + 8].try_into().ok()?) as usize;
+            let fmt = u32::from_le_bytes(gxt[base + 20..base + 24].try_into().ok()?);
+            let w = u16::from_le_bytes(gxt[base + 24..base + 26].try_into().ok()?);
+            let h = u16::from_le_bytes(gxt[base + 26..base + 28].try_into().ok()?);
+            // Expect 512x512 BC3/DXT5 (`0x87000000`, 262,144 bytes per texture)
+            if fmt != 0x8700_0000 || w != 512 || h != 512 || sz != 262_144 || off + sz > gxt.len() {
+                return None;
+            }
+            page_offsets.push(off);
+        }
+
+        // Build Shift-JIS codepoint -> linear slot index from `JIS_LEVEL2_filter.txt`
+        let mut slot_map = std::collections::HashMap::new();
+        let mut idx = 0usize;
+        for line in jis_filter.split(|&b| b == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            for pair in line.chunks_exact(2) {
+                let code = u16::from_be_bytes([pair[0], pair[1]]);
+                slot_map.insert(code, idx);
+                idx += 1;
+            }
+        }
+        if slot_map.is_empty() {
+            return None;
+        }
+
+        Some(Self {
+            gxt,
+            page_offsets,
+            slot_map,
+            decoded_pages: std::collections::HashMap::new(),
+        })
+    }
+
+    /// Classify a 32x32 glyph slot as punctuation/whitespace vs CJK character using its
+    /// decoded BC3 alpha bounding box and lit pixel count.
+    pub fn is_slot_punct(&mut self, sjis_code: u16) -> bool {
+        let Some(&idx) = self.slot_map.get(&sjis_code) else {
+            return false;
+        };
+        // Page 0 holds half-width ASCII; full-width JIS slots start at page 1 (256 glyphs/page).
+        let page = 1 + (idx / 256);
+        let rem = idx % 256;
+        let row = rem / 16;
+        let col = rem % 16;
+        if page >= self.page_offsets.len() {
+            return false;
+        }
+        let img = self.get_or_decode_page(page);
+
+        let mut lit = 0usize;
+        let mut min_x = 32usize;
+        let mut max_x = 0usize;
+        let mut min_y = 32usize;
+        let mut max_y = 0usize;
+        for dy in 0..32usize {
+            let row_off = (row * 32 + dy) * 512 + col * 32;
+            for dx in 0..32usize {
+                if img[row_off + dx] > 80 {
+                    lit += 1;
+                    if dx < min_x {
+                        min_x = dx;
+                    }
+                    if dx > max_x {
+                        max_x = dx;
+                    }
+                    if dy < min_y {
+                        min_y = dy;
+                    }
+                    if dy > max_y {
+                        max_y = dy;
+                    }
+                }
+            }
+        }
+        if lit == 0 {
+            return true;
+        }
+        let bw = max_x + 1 - min_x;
+        let bh = max_y + 1 - min_y;
+        bw <= 12 || (bh <= 7 && (lit < 48 || bw >= 30))
+    }
+
+    fn get_or_decode_page(&mut self, page: usize) -> &[u8] {
+        let off = self.page_offsets[page];
+        let gxt = self.gxt;
+        self.decoded_pages.entry(page).or_insert_with(|| {
+            let raw = &gxt[off..off + 262_144];
+            decode_bc3_swizzled_512_alpha(raw)
+        })
+    }
+}
+
+/// Decode the 512x512 alpha plane of a Vita Morton-swizzled UBC3/DXT5 texture (128x128 4x4 blocks).
+pub fn decode_bc3_swizzled_512_alpha(raw: &[u8]) -> Vec<u8> {
+    let mut img = vec![0u8; 512 * 512];
+    for bi in 0..(128 * 128) {
+        let mut bx = 0usize;
+        let mut by = 0usize;
+        for bit in 0..7 {
+            by |= ((bi >> (2 * bit)) & 1) << bit;
+            bx |= ((bi >> (2 * bit + 1)) & 1) << bit;
+        }
+        let blk = &raw[bi * 16..bi * 16 + 16];
+        let a0 = blk[0] as u16;
+        let a1 = blk[1] as u16;
+        let mut lut = [0u8; 8];
+        lut[0] = a0 as u8;
+        lut[1] = a1 as u8;
+        if a0 > a1 {
+            for k in 0..6u16 {
+                lut[(2 + k) as usize] = (((6 - k) * a0 + (k + 1) * a1) / 7) as u8;
+            }
+        } else {
+            for k in 0..4u16 {
+                lut[(2 + k) as usize] = (((4 - k) * a0 + (k + 1) * a1) / 5) as u8;
+            }
+            lut[6] = 0;
+            lut[7] = 255;
+        }
+        let bits = (blk[2] as u64)
+            | ((blk[3] as u64) << 8)
+            | ((blk[4] as u64) << 16)
+            | ((blk[5] as u64) << 24)
+            | ((blk[6] as u64) << 32)
+            | ((blk[7] as u64) << 40);
+        for py in 0..4usize {
+            let row_off = (by * 4 + py) * 512 + bx * 4;
+            for px in 0..4usize {
+                let code = ((bits >> (3 * (py * 4 + px))) & 7) as usize;
+                img[row_off + px] = lut[code];
+            }
+        }
+    }
+    img
 }

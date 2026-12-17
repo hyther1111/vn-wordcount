@@ -58,6 +58,62 @@ impl EngineScanner for AsarScanner {
         let mut files_scanned = 0usize;
         let mut has_ks = false;
 
+        // Electron runtime precedence: unpacked `resources/app/` overrides `resources/app.asar`.
+        let mut loose_app_dirs: Vec<PathBuf> = Vec::new();
+        for asar_path in &asars {
+            if let Some(parent) = asar_path.parent() {
+                let app_dir = parent.join("app");
+                if app_dir.is_dir() && !loose_app_dirs.contains(&app_dir) {
+                    loose_app_dirs.push(app_dir);
+                }
+            }
+        }
+        for app_dir in &loose_app_dirs {
+            let mut ks_paths = Vec::new();
+            for entry in WalkDir::new(app_dir)
+                .max_depth(6)
+                .into_iter()
+                .filter_entry(|e| e.depth() == 0 || !is_ignored_dir_name(e.path()))
+                .flatten()
+            {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let rel = entry
+                    .path()
+                    .strip_prefix(app_dir)
+                    .unwrap_or(entry.path())
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if is_candidate_asar_ks(&rel) {
+                    ks_paths.push(entry.into_path());
+                }
+            }
+            ks_paths.sort();
+            if !ks_paths.is_empty() {
+                has_ks = true;
+                let mut ks_hits = 0usize;
+                for p in ks_paths {
+                    let Ok(bytes) = std::fs::read(&p) else {
+                        continue;
+                    };
+                    let text = decode_bytes(&bytes, EncodingHint::Auto);
+                    parse_ks_script(&text, &mut counter);
+                    files_scanned += 1;
+                    ks_hits += 1;
+                }
+                let rel_app = app_dir
+                    .strip_prefix(game_dir)
+                    .unwrap_or(app_dir)
+                    .to_string_lossy()
+                    .into_owned();
+                notes.push(format!(
+                    "{rel_app}: scanned {ks_hits} unpacked .ks scenario scripts (overrides app.asar)"
+                ));
+            }
+        }
+
+        if counter.total_chars_no_punct == 0 {
         for asar_path in &asars {
             let Ok(mut f) = File::open(asar_path) else {
                 continue;
@@ -140,6 +196,7 @@ impl EngineScanner for AsarScanner {
                     archive.entries.len()
                 ));
             }
+        }
         }
 
         let display_name = if has_ks {

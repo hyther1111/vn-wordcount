@@ -177,11 +177,6 @@ impl EngineScanner for BgiScanner {
                 }
 
                 let strings = extract_bgi_script_raw_strings(&script_bytes);
-                for s in strings.iter().take(6) {
-                    if sample_slices.len() < 400 {
-                        sample_slices.push(s.clone());
-                    }
-                }
                 let key = entry.name.to_ascii_lowercase();
                 if per_script_raw_strings.insert(key, strings).is_some() {
                     superseded += 1;
@@ -216,11 +211,6 @@ impl EngineScanner for BgiScanner {
                 continue;
             }
             let strings = extract_bgi_script_raw_strings(&script_bytes);
-            for s in strings.iter().take(6) {
-                if sample_slices.len() < 400 {
-                    sample_slices.push(s.clone());
-                }
-            }
             let key = lp
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -228,6 +218,72 @@ impl EngineScanner for BgiScanner {
                 .to_ascii_lowercase();
             if per_script_raw_strings.insert(key, strings).is_some() {
                 superseded += 1;
+            }
+        }
+
+        // Check Enigma Virtual Box (`EVB\0`) containers (e.g. `BGI_CHS.exe`) for virtual compiled
+        // BGI scripts that override base `.arc` scripts cleanly by lowercase stem.
+        for evb_path in crate::engines::evb::find_evb_containers(game_dir, 1) {
+            let Ok(mut ef) = File::open(&evb_path) else {
+                continue;
+            };
+            let Some(entries) = crate::engines::evb::read_evb_entries(&mut ef) else {
+                continue;
+            };
+            let mut evb_hits = 0usize;
+            for entry in entries {
+                let fname = entry.file_name();
+                if !is_candidate_bgi_script_entry(fname, entry.orig_size) {
+                    continue;
+                }
+                // Fast prefix check (decompresses at most chunk 0) to skip BMP/media entries
+                let Some(peek) = crate::engines::evb::read_evb_entry_prefix(&mut ef, &entry, 32)
+                else {
+                    continue;
+                };
+                if !peek.starts_with(MAGIC_BGI_SCRIPT) && !peek.starts_with(MAGIC_DSC) {
+                    continue;
+                }
+                let Some(raw) = crate::engines::evb::read_evb_entry_bytes(&mut ef, &entry) else {
+                    continue;
+                };
+                let script_bytes = if raw.starts_with(MAGIC_DSC) {
+                    match decompress_dsc(&raw) {
+                        Ok(dec) => {
+                            dsc_decompressed += 1;
+                            dec
+                        }
+                        Err(_) => continue,
+                    }
+                } else {
+                    raw
+                };
+                if !script_bytes.starts_with(MAGIC_BGI_SCRIPT) {
+                    continue;
+                }
+                let strings = extract_bgi_script_raw_strings(&script_bytes);
+                let key = fname.to_ascii_lowercase();
+                if per_script_raw_strings.insert(key, strings).is_some() {
+                    superseded += 1;
+                }
+                evb_hits += 1;
+            }
+            if evb_hits > 0 {
+                if let Some(name) = evb_path.file_name().and_then(|s| s.to_str()) {
+                    notes.push(format!("{name} (EVB): {evb_hits} virtual compiled scripts"));
+                }
+            }
+        }
+
+        // Collect encoding detection samples from the final winning scripts AFTER all overlays
+        for strings in per_script_raw_strings.values() {
+            for s in strings.iter().take(6) {
+                if sample_slices.len() < 400 {
+                    sample_slices.push(s.clone());
+                }
+            }
+            if sample_slices.len() >= 400 {
+                break;
             }
         }
 
@@ -307,8 +363,20 @@ fn is_candidate_bgi_script_entry(name: &str, size: u64) -> bool {
     // Skip obvious system/debug scripts and media extensions
     if matches!(
         lower.as_str(),
-        "effect" | "flagchk" | "flagdebug" | "function" | "sysprg" | "system" | "init" | "macro"
+        "effect"
+            | "flagchk"
+            | "flagdebug"
+            | "function"
+            | "sysprg"
+            | "system"
+            | "init"
+            | "macro"
+            | "makerlogo"
+            | "titlemovie"
+            | "main"
+            | "main_test"
     ) || lower.starts_with("sys_")
+        || lower.starts_with("setupfor")
         || lower.starts_with("debug")
         || lower.starts_with("_")
     {
@@ -571,47 +639,40 @@ pub fn extract_bgi_script_raw_strings(script: &[u8]) -> Vec<Vec<u8>> {
         return Vec::new();
     }
 
-    // Step 1: Locate the contiguous NUL-terminated string table at the tail of the script
-    // by walking backwards from EOF while bytes remain valid string/NUL bytes.
-    let mut str_table_start = script.len();
-    let mut i = script.len();
-    while i > code_start {
-        let b = script[i - 1];
-        if b == 0 || b == b'\n' || b == b'\r' || b == b'\t' || b >= 0x20 {
-            i -= 1;
-            str_table_start = i;
-        } else {
-            break;
-        }
-    }
-    // Advance past any partial bytes to the first clean NUL boundary if we stopped inside bytecode
-    if str_table_start > code_start {
-        if let Some(nul) = memchr::memchr(0, &script[str_table_start..]) {
-            let candidate = str_table_start + nul + 1;
-            if candidate < script.len() {
-                str_table_start = candidate;
-            }
-        }
-    }
-
-    // Step 2: Walk 4-byte aligned bytecode in `code_start..str_table_start` looking for
-    // `PushString` (`0x00000003 <rel_off>`) whose target lands inside `str_table_start..script.len()`
-    // right at a string start (either `str_table_start` or immediately after a NUL byte).
+    // Step 1: Walk 4-byte aligned bytecode from `code_start` looking for `PushString`
+    // (`0x00000003 <rel_off>`) whose target `abs_off = code_start + rel_off` lands strictly
+    // after `pos` at a NUL-terminated string boundary (`script[abs_off - 1] == 0`).
+    // Because bytecode precedes the string pool, tightening `code_end = code_end.min(abs_off)`
+    // converges cleanly to the true bytecode/string-table boundary even when repacked Chinese
+    // patches append translated strings past non-text padding bytes near EOF.
     let mut ordered_offsets: Vec<usize> = Vec::new();
+    let mut code_end = script.len();
     let mut pos = code_start;
-    while pos + 8 <= str_table_start {
+    while pos + 8 <= code_end {
         let word = u32::from_le_bytes(script[pos..pos + 4].try_into().unwrap());
         if word == 0x0000_0003 {
             let rel_off = u32::from_le_bytes(script[pos + 4..pos + 8].try_into().unwrap()) as usize;
             let abs_off = code_start.saturating_add(rel_off);
-            if abs_off >= str_table_start
+            if abs_off > pos + 8
                 && abs_off < script.len()
                 && script[abs_off] != 0
-                && (abs_off == str_table_start || script[abs_off - 1] == 0)
+                && script[abs_off - 1] == 0
             {
-                ordered_offsets.push(abs_off);
-                pos += 8;
-                continue;
+                let end = memchr::memchr(0, &script[abs_off..])
+                    .map(|k| abs_off + k)
+                    .unwrap_or(script.len());
+                let slice = &script[abs_off..end];
+                if slice.len() <= 2048
+                    && !slice.is_empty()
+                    && slice
+                        .iter()
+                        .all(|&b| b == b'\n' || b == b'\r' || b == b'\t' || b >= 0x20)
+                {
+                    code_end = code_end.min(abs_off);
+                    ordered_offsets.push(abs_off);
+                    pos += 8;
+                    continue;
+                }
             }
         }
         pos += 4;
@@ -631,7 +692,26 @@ pub fn extract_bgi_script_raw_strings(script: &[u8]) -> Vec<Vec<u8>> {
         return out;
     }
 
-    // Fallback: iterate all NUL-terminated CJK strings directly from the string-table tail
+    // Fallback: locate contiguous NUL-terminated string-table tail backwards from EOF
+    let mut str_table_start = script.len();
+    let mut i = script.len();
+    while i > code_start {
+        let b = script[i - 1];
+        if b == 0 || b == b'\n' || b == b'\r' || b == b'\t' || b >= 0x20 {
+            i -= 1;
+            str_table_start = i;
+        } else {
+            break;
+        }
+    }
+    if str_table_start > code_start {
+        if let Some(nul) = memchr::memchr(0, &script[str_table_start..]) {
+            let candidate = str_table_start + nul + 1;
+            if candidate < script.len() {
+                str_table_start = candidate;
+            }
+        }
+    }
     let mut cur = str_table_start;
     while cur < script.len() {
         if script[cur] == 0 {
@@ -659,6 +739,15 @@ fn is_bgi_text_slice(slice: &[u8]) -> bool {
         .iter()
         .any(|&b| b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t')
     {
+        return false;
+    }
+    // Exclude BGI's built-in Shift-JIS engine error message (`指定されたラベルは見つかりませんでした。`)
+    // embedded at the end of compiled scripts even in Chinese-patched builds.
+    const BGI_MISSING_LABEL_ERR: &[u8] = &[
+        0x8E, 0x77, 0x92, 0xE8, 0x82, 0xB3, 0x82, 0xEA, 0x82, 0xBD, 0x83, 0x89, 0x83, 0x78, 0x83,
+        0x8B,
+    ];
+    if slice.starts_with(BGI_MISSING_LABEL_ERR) {
         return false;
     }
     // Keep strings containing non-ASCII CJK bytes, or multi-word ASCII English sentences

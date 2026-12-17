@@ -5172,3 +5172,322 @@ mod psvita_tests {
             .any(|n| n.contains("archive.psarc: 1 story TextAsset")));
     }
 }
+
+mod v015_patch_overlay_tests {
+    use super::*;
+    use vn_wordcount::engines::evb::{
+        decompress_aplib, read_evb_entries, read_evb_entry_bytes, read_evb_entry_prefix,
+    };
+    use vn_wordcount::engines::psvita::VitaGxtBc3Atlas;
+
+    fn encode_utf16le_z(s: &str) -> Vec<u8> {
+        let mut out: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        out.extend_from_slice(&[0, 0]);
+        out
+    }
+
+    fn build_synthetic_evb(files: &[(&str, &[u8])], embed_in_mz: bool) -> Vec<u8> {
+        // Tree layout: root `%DEFAULT FOLDER%` containing optional 1-level subfolders/files
+        // Build flat under `%DEFAULT FOLDER%` or one subfolder `dir/file`
+        let mut folder_map: std::collections::BTreeMap<String, Vec<(String, &[u8])>> =
+            std::collections::BTreeMap::new();
+        let mut root_files: Vec<(String, &[u8])> = Vec::new();
+        for &(path, data) in files {
+            if let Some((dir, name)) = path.split_once('/') {
+                folder_map
+                    .entry(dir.to_owned())
+                    .or_default()
+                    .push((name.to_owned(), data));
+            } else {
+                root_files.push((path.to_owned(), data));
+            }
+        }
+
+        let mut tree_body = Vec::new();
+        // 19-byte main node header (starts at offset 0x40; first 4 bytes are tree_size filled later)
+        tree_body.extend_from_slice(&0u32.to_le_bytes()); // tree_size placeholder
+        tree_body.extend_from_slice(&0u64.to_le_bytes());
+        tree_body.extend_from_slice(&1u32.to_le_bytes()); // root_count = 1
+        tree_body.extend_from_slice(&[0u8; 3]); // padding to offset 19
+
+        let mut next_id = 1u32;
+        let root_children = (root_files.len() + folder_map.len()) as u32;
+        // Root folder node
+        tree_body.extend_from_slice(&next_id.to_le_bytes());
+        next_id += 1;
+        tree_body.extend_from_slice(&1u32.to_le_bytes());
+        tree_body.extend_from_slice(&root_children.to_le_bytes());
+        tree_body.extend_from_slice(&encode_utf16le_z("%DEFAULT FOLDER%"));
+        tree_body.push(3u8); // folder
+        tree_body.extend_from_slice(&[0u8; 29]);
+
+        let mut data_blob = Vec::new();
+        let mut push_file_node =
+            |tree_b: &mut Vec<u8>, nid: &mut u32, name: &str, payload: &[u8], level: u32| {
+                tree_b.extend_from_slice(&nid.to_le_bytes());
+                *nid += 1;
+                tree_b.extend_from_slice(&level.to_le_bytes());
+                tree_b.extend_from_slice(&0u32.to_le_bytes());
+                tree_b.extend_from_slice(&encode_utf16le_z(name));
+                tree_b.push(2u8); // file
+                let mut meta = [0u8; 57];
+                let sz = payload.len() as u64;
+                let rel_off = data_blob.len() as u64;
+                meta[2..10].copy_from_slice(&sz.to_le_bytes());
+                meta[41..49].copy_from_slice(&rel_off.to_le_bytes());
+                meta[49..57].copy_from_slice(&sz.to_le_bytes());
+                tree_b.extend_from_slice(&meta);
+                data_blob.extend_from_slice(payload);
+            };
+
+        for (fname, payload) in root_files {
+            push_file_node(&mut tree_body, &mut next_id, &fname, payload, 2);
+        }
+        for (dir, children) in folder_map {
+            tree_body.extend_from_slice(&next_id.to_le_bytes());
+            next_id += 1;
+            tree_body.extend_from_slice(&2u32.to_le_bytes());
+            tree_body.extend_from_slice(&(children.len() as u32).to_le_bytes());
+            tree_body.extend_from_slice(&encode_utf16le_z(&dir));
+            tree_body.push(3u8);
+            tree_body.extend_from_slice(&[0u8; 29]);
+            for (fname, payload) in children {
+                push_file_node(&mut tree_body, &mut next_id, &fname, payload, 3);
+            }
+        }
+
+        let tree_size_field = (tree_body.len() - 4) as u32;
+        tree_body[0..4].copy_from_slice(&tree_size_field.to_le_bytes());
+
+        let mut evb = Vec::new();
+        if embed_in_mz {
+            evb.extend_from_slice(b"MZ");
+            evb.resize(256, 0);
+        }
+        evb.extend_from_slice(b"EVB\x00\x40\x00\x00\x00");
+        evb.extend_from_slice(&[0u8; 56]); // rest of 64-byte header
+        evb.extend_from_slice(&tree_body);
+        evb.extend_from_slice(&data_blob);
+        evb
+    }
+
+    fn build_synthetic_bgi_script(lines_gbk: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"BurikoCompiledScriptVer1.00\0");
+        out.extend_from_slice(&4u32.to_le_bytes()); // extra_hdr = 4 => code_start = 32
+        let code_start = out.len();
+        // Reserve N * 8 bytes of PushString (0x00000003, rel_off) + 4-byte NUL separator
+        let code_len = lines_gbk.len() * 8 + 4;
+        out.resize(code_start + code_len, 0);
+
+        for (i, &line) in lines_gbk.iter().enumerate() {
+            let abs_off = out.len();
+            let rel_off = (abs_off - code_start) as u32;
+            let op_pos = code_start + i * 8;
+            out[op_pos..op_pos + 4].copy_from_slice(&3u32.to_le_bytes());
+            out[op_pos + 4..op_pos + 8].copy_from_slice(&rel_off.to_le_bytes());
+            let (enc, _, _) = encoding_rs::GB18030.encode(line);
+            out.extend_from_slice(&enc);
+            out.push(0);
+        }
+        out
+    }
+
+    fn build_synthetic_fvp_hcb(lines: &[&str], enc: &'static encoding_rs::Encoding) -> Vec<u8> {
+        let mut code = vec![0u8; 4]; // sys_off placeholder
+        for &s in lines {
+            let (raw, _, _) = enc.encode(s);
+            code.push(0x0E); // PushString
+            code.push((raw.len() + 1) as u8);
+            code.extend_from_slice(&raw);
+            code.push(0);
+        }
+        code.push(0x04); // Ret
+        let sys_off = code.len() as u32;
+        code[0..4].copy_from_slice(&sys_off.to_le_bytes());
+        // Minimal syscall table footer: entry_point(4) + zero(8) + title_len(1) + title + syscall_count(2)
+        code.extend_from_slice(&4u32.to_le_bytes());
+        code.extend_from_slice(&[0u8; 8]);
+        code.push(5u8);
+        code.extend_from_slice(b"TEST\0");
+        code.extend_from_slice(&0u16.to_le_bytes());
+        code
+    }
+
+    #[test]
+    fn test_evb_vfs_aplib_and_bgi_evb_overlay() {
+        // 1. Minimal literal-only aPLib stream ("AB" + EOF short-match 0x00)
+        // First byte 'A', bit 0 -> literal 'B', bits 1,1,0 + 0x00 -> end
+        let aplib_stream = [b'A', 0b0_110_0000, b'B', 0x00];
+        assert_eq!(decompress_aplib(&aplib_stream, 16).unwrap(), b"AB");
+
+        // 2. Synthetic EVB container embedded in PE (`MZ...EVB\0`) overriding BGI JP script with CN
+        let cn_script = build_synthetic_bgi_script(&[
+            "「早春的天京，微风拂过古老的皇陵。」",
+            "「无论前路多么艰难，我都会守护大家！」",
+        ]);
+        let evb_exe = build_synthetic_evb(&[("ep01", &cn_script)], true);
+
+        let mut cur = Cursor::new(evb_exe.clone());
+        let entries = read_evb_entries(&mut cur).expect("parse EVB entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].file_name(), "ep01");
+        assert_eq!(
+            read_evb_entry_prefix(&mut cur, &entries[0], 28).unwrap(),
+            b"BurikoCompiledScriptVer1.00\0"
+        );
+        assert_eq!(read_evb_entry_bytes(&mut cur, &entries[0]).unwrap(), cn_script);
+
+        let tmp = TempDir::new().unwrap();
+        // Base JP BGI script on disk (loose) overridden by EVB `BGI_CHS.exe`
+        let jp_script = {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"BurikoCompiledScriptVer1.00\0");
+            out.extend_from_slice(&4u32.to_le_bytes());
+            let cs = out.len();
+            out.resize(cs + 12, 0);
+            let rel = (out.len() - cs) as u32;
+            out[cs..cs + 4].copy_from_slice(&3u32.to_le_bytes());
+            out[cs + 4..cs + 8].copy_from_slice(&rel.to_le_bytes());
+            let (sj, _, _) = encoding_rs::SHIFT_JIS.encode("「これは日本語の元スクリプトです。」");
+            out.extend_from_slice(&sj);
+            out.push(0);
+            out
+        };
+        std::fs::write(tmp.path().join("ep01"), &jp_script).unwrap();
+        std::fs::write(tmp.path().join("BGI_CHS.exe"), &evb_exe).unwrap();
+
+        let res =
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+        assert_eq!(res.engine_id, "bgi");
+        assert_eq!(res.status, ScanStatus::Supported);
+        assert_eq!(res.detected_language, DetectedLanguage::Chinese);
+        assert_eq!(res.line_count, 2);
+        assert!(res
+            .notes
+            .iter()
+            .any(|n| n.contains("BGI_CHS.exe (EVB): 1 virtual compiled")));
+    }
+
+    #[test]
+    fn test_fvp_dotfile_chinese_hcb_and_electron_unpacked_app_override() {
+        // 1. FVP dotfile `.game.hcb` (GB18030 Chinese) preferred over `game.hcb` (Shift-JIS JP)
+        let tmp_fvp = TempDir::new().unwrap();
+        let jp_hcb = build_synthetic_fvp_hcb(
+            &[
+                "「おはようございます、今日もいい天気ですね！」",
+                "「一緒に学校へ行きましょう！」",
+            ],
+            encoding_rs::SHIFT_JIS,
+        );
+        let cn_hcb = build_synthetic_fvp_hcb(
+            &[
+                "「早上好，今天的天气真不错呢！」",
+                "「我们一起去学校吧！」",
+            ],
+            encoding_rs::GB18030,
+        );
+        std::fs::write(tmp_fvp.path().join("game.hcb"), &jp_hcb).unwrap();
+        std::fs::write(tmp_fvp.path().join(".game.hcb"), &cn_hcb).unwrap();
+
+        let res_fvp =
+            scan_game_dir_with_options(tmp_fvp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+        assert_eq!(res_fvp.engine_id, "fvp");
+        assert_eq!(res_fvp.detected_language, DetectedLanguage::Chinese);
+        assert!(res_fvp.notes.iter().any(|n| n.contains(".game.hcb")));
+
+        // 2. Electron unpacked `resources/app/` overrides `resources/app.asar`
+        let tmp_el = TempDir::new().unwrap();
+        let res_dir = tmp_el.path().join("resources");
+        std::fs::create_dir_all(res_dir.join("app/data/scenario")).unwrap();
+        // Minimal valid ASAR header containing a JP script
+        let jp_ks = "「これはアーカイブ内の日本語スクリプトです。」[p]\n";
+        let header_json = format!(
+            r#"{{"files":{{"data":{{"files":{{"scenario":{{"files":{{"scene1.ks":{{"size":{},"offset":"0"}}}}}}}}}}}}}}"#,
+            jp_ks.len()
+        );
+        let hbytes = header_json.as_bytes();
+        let padded_len = (hbytes.len() + 3) & !3;
+        let mut asar = Vec::new();
+        asar.extend_from_slice(&4u32.to_le_bytes());
+        asar.extend_from_slice(&((padded_len + 8) as u32).to_le_bytes());
+        asar.extend_from_slice(&((padded_len + 4) as u32).to_le_bytes());
+        asar.extend_from_slice(&(hbytes.len() as u32).to_le_bytes());
+        asar.extend_from_slice(hbytes);
+        asar.resize(16 + padded_len, 0);
+        asar.extend_from_slice(jp_ks.as_bytes());
+        std::fs::write(res_dir.join("app.asar"), &asar).unwrap();
+        std::fs::write(
+            res_dir.join("app/data/scenario/scene1.ks"),
+            "「一片純白。放眼望去，四面八方全是純白。」[p]\n「這是繁體中文的未封包補丁劇本！」[p]\n",
+        )
+        .unwrap();
+
+        let res_el =
+            scan_game_dir_with_options(tmp_el.path(), &ScanOptions { sample_count: 5 }).unwrap();
+        assert_eq!(res_el.engine_id, "electron_asar");
+        assert_eq!(res_el.detected_language, DetectedLanguage::Chinese);
+        assert_eq!(res_el.line_count, 2);
+        assert!(res_el.notes.iter().any(|n| n.contains("overrides app.asar")));
+    }
+
+    #[test]
+    fn test_vita_gxt_bc3_alpha_geometric_punct_classifier() {
+        // Build a minimal 2-page 512x512 BC3/DXT5 GXT atlas:
+        // Page 0 = ASCII placeholder (blank), Page 1 = JIS slots 0..255:
+        //   slot 0 (`0x9844`): 24x24 solid hanzi glyph (blocks (1..7, 1..7) lit -> bw=24, bh=24)
+        //   slot 1 (`0x984c`): 4x20 narrow exclamation mark (blocks (11..12, 1..6) lit -> bw=4, bh=20)
+        //   slot 2 (`0x99af`): blank fullwidth space (0 lit pixels)
+        let mut page1 = vec![0u8; 262_144];
+        let set_block_alpha_full = |page: &mut [u8], bx: usize, by: usize| {
+            // Vita Morton swizzle for 128x128 blocks
+            let mut bi = 0usize;
+            for bit in 0..7 {
+                bi |= ((by >> bit) & 1) << (2 * bit);
+                bi |= ((bx >> bit) & 1) << (2 * bit + 1);
+            }
+            let off = bi * 16;
+            page[off] = 255; // a0 = 255
+            page[off + 1] = 255; // a1 = 255 -> all 16 pixels alpha = 255
+        };
+        // Slot 0 at tile (row=0, col=0) -> blocks bx=0..8, by=0..8: fill bx=1..7, by=1..7 (24x24)
+        for by in 1..7 {
+            for bx in 1..7 {
+                set_block_alpha_full(&mut page1, bx, by);
+            }
+        }
+        // Slot 1 at tile (row=0, col=1) -> blocks bx=8..16, by=0..8: fill bx=11, by=1..6 (4x20)
+        for by in 1..6 {
+            set_block_alpha_full(&mut page1, 11, by);
+        }
+
+        let data_off: u32 = 32 + 2 * 32;
+        let mut gxt = Vec::new();
+        gxt.extend_from_slice(b"GXT\0");
+        gxt.extend_from_slice(&0x1000_0003u32.to_le_bytes());
+        gxt.extend_from_slice(&2u32.to_le_bytes()); // num_tex = 2
+        gxt.extend_from_slice(&data_off.to_le_bytes());
+        gxt.extend_from_slice(&(2 * 262_144u32).to_le_bytes());
+        gxt.extend_from_slice(&[0u8; 12]);
+        for i in 0..2u32 {
+            gxt.extend_from_slice(&(data_off + i * 262_144).to_le_bytes());
+            gxt.extend_from_slice(&262_144u32.to_le_bytes());
+            gxt.extend_from_slice(&u32::MAX.to_le_bytes());
+            gxt.extend_from_slice(&0u32.to_le_bytes());
+            gxt.extend_from_slice(&0u32.to_le_bytes());
+            gxt.extend_from_slice(&0x8700_0000u32.to_le_bytes()); // UBC3
+            gxt.extend_from_slice(&512u16.to_le_bytes());
+            gxt.extend_from_slice(&512u16.to_le_bytes());
+            gxt.extend_from_slice(&1u16.to_le_bytes());
+            gxt.extend_from_slice(&0u16.to_le_bytes());
+        }
+        gxt.extend_from_slice(&vec![0u8; 262_144]); // page 0
+        gxt.extend_from_slice(&page1); // page 1
+
+        let jis_filter = [0x98, 0x44, 0x98, 0x4C, 0x99, 0xAF, b'\r', b'\n'];
+        let mut atlas = VitaGxtBc3Atlas::parse(&gxt, &jis_filter).expect("parse synthetic GXT");
+        assert!(!atlas.is_slot_punct(0x9844)); // 24x24 hanzi
+        assert!(atlas.is_slot_punct(0x984C)); // 4x20 punctuation
+        assert!(atlas.is_slot_punct(0x99AF)); // 0x0 blank space
+    }
+}

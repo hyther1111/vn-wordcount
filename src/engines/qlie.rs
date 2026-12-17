@@ -106,11 +106,64 @@ impl EngineScanner for QlieScanner {
         // Also check for any loose `.s` scenario scripts in `GameData\` or `scenario\` (override packs)
         let loose_scripts = find_loose_s_files(game_dir);
 
+        // Also check Enigma Virtual Box (`EVB\0`) containers (e.g. `*_cn.exe`) for embedded
+        // `FilePackVer3.1` `.pack` patch archives (e.g. `GameData/data8.pack`).
+        let mut evb_scripts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for evb_path in crate::engines::evb::find_evb_containers(game_dir, 2) {
+            let Ok(mut ef) = File::open(&evb_path) else {
+                continue;
+            };
+            let Some(entries) = crate::engines::evb::read_evb_entries(&mut ef) else {
+                continue;
+            };
+            for entry in entries {
+                let fname = entry.file_name().to_ascii_lowercase();
+                if !fname.ends_with(".pack") {
+                    continue;
+                }
+                let Some(pack_bytes) = crate::engines::evb::read_evb_entry_bytes(&mut ef, &entry)
+                else {
+                    continue;
+                };
+                let mut cur = std::io::Cursor::new(pack_bytes.as_slice());
+                let Ok((common_key, q_entries)) = read_qlie_v31_index(&mut cur) else {
+                    continue;
+                };
+                let mut extracted_s = 0usize;
+                for qe in q_entries {
+                    if !qe.name.to_ascii_lowercase().ends_with(".s") {
+                        continue;
+                    }
+                    if (qe.comp_size as usize) > MAX_SCRIPT_BYTES
+                        || (qe.uncomp_size as usize) > MAX_SCRIPT_BYTES
+                    {
+                        continue;
+                    }
+                    if let Ok(raw) =
+                        read_qlie_entry_bytes(&mut cur, &qe, common_key, code_table.as_ref())
+                    {
+                        let norm = qe.name.replace('/', "\\").to_ascii_lowercase();
+                        evb_scripts.insert(norm, raw);
+                        extracted_s += 1;
+                    }
+                }
+                if extracted_s > 0 {
+                    if let Some(evb_name) = evb_path.file_name().and_then(|s| s.to_str()) {
+                        notes.push(format!(
+                            "{evb_name} (EVB) -> {}: extracted {extracted_s} .s script overrides",
+                            entry.file_name()
+                        ));
+                    }
+                }
+            }
+        }
+
         // Decide whether to restrict to `scenario\` scripts when a `scenario\` hierarchy exists
         let has_scenario_dir = winning_scripts
             .keys()
             .any(|k| k.starts_with("scenario\\"))
-            || loose_scripts.keys().any(|k| k.starts_with("scenario\\"));
+            || loose_scripts.keys().any(|k| k.starts_with("scenario\\"))
+            || evb_scripts.keys().any(|k| k.starts_with("scenario\\"));
 
         notes.push(format!(
             "Indexed {} FilePackVer3.1 archives ({total_pack_entries} total entries, {} .s scripts)",
@@ -123,9 +176,9 @@ impl EngineScanner for QlieScanner {
         let mut files_scanned = 0usize;
         let mut files_encrypted_skipped = 0usize;
 
-        // First scan pack scripts that aren't overridden by loose scripts
+        // First scan pack scripts that aren't overridden by loose or EVB scripts
         for (norm_key, (pack_path, common_key, entry)) in &winning_scripts {
-            if loose_scripts.contains_key(norm_key) {
+            if loose_scripts.contains_key(norm_key) || evb_scripts.contains_key(norm_key) {
                 continue;
             }
             if !is_story_script_path(norm_key, has_scenario_dir) {
@@ -155,6 +208,19 @@ impl EngineScanner for QlieScanner {
             };
 
             let text = decode_bytes(&raw_bytes, EncodingHint::Auto);
+            files_scanned += 1;
+            extract_qlie_script_dialogue(&text, &mut counter);
+        }
+
+        // Scan EVB `.pack` `.s` script overrides (not overridden by loose `.s` files)
+        for (norm_key, raw_bytes) in &evb_scripts {
+            if loose_scripts.contains_key(norm_key) {
+                continue;
+            }
+            if !is_story_script_path(norm_key, has_scenario_dir) {
+                continue;
+            }
+            let text = decode_bytes(raw_bytes, EncodingHint::Auto);
             files_scanned += 1;
             extract_qlie_script_dialogue(&text, &mut counter);
         }

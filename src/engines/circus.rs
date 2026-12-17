@@ -163,9 +163,12 @@ impl EngineScanner for CircusScanner {
 
         // Pass 1: Extract raw dialogue byte slices from all .mes / .tct scripts
         // so we can detect the game's legacy encoding (Shift-JIS vs GBK vs Big5) globally.
-        let mut per_file_strings: Vec<Vec<Vec<u8>>> = Vec::new();
-        let mut sample_slices: Vec<Vec<u8>> = Vec::new();
-        let mut files_scanned = 0usize;
+        // Also overlay virtual `.mes` files from Enigma Virtual Box (`EVB\0`) containers
+        // (e.g. `aichs.dat` / `*_chs.exe`) cleanly by lowercase filename without double-counting.
+        let mut mes_by_name: std::collections::BTreeMap<String, Vec<Vec<u8>>> =
+            std::collections::BTreeMap::new();
+        let mut extra_file_strings: Vec<Vec<Vec<u8>>> = Vec::new();
+        let mut extra_files_scanned = 0usize;
 
         for p in &mes_files {
             if is_system_mes_name(p) {
@@ -174,37 +177,78 @@ impl EngineScanner for CircusScanner {
             let Ok(bytes) = std::fs::read(p) else {
                 continue;
             };
+            let key = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
             let extracted = extract_mes_raw_dialogue_bytes(&bytes);
-            if !extracted.is_empty() {
-                for s in extracted.iter().take(8) {
-                    if sample_slices.len() < 400 {
-                        sample_slices.push(s.clone());
+            mes_by_name.insert(key, extracted);
+        }
+
+        // Check Enigma Virtual Box (`EVB\0`) containers for virtual `.mes` overrides
+        let mut evb_mes_hits = 0usize;
+        let mut evb_superseded = 0usize;
+        for evb_path in crate::engines::evb::find_evb_containers(game_dir, 1) {
+            let Ok(mut ef) = File::open(&evb_path) else {
+                continue;
+            };
+            let Some(entries) = crate::engines::evb::read_evb_entries(&mut ef) else {
+                continue;
+            };
+            let mut this_evb = 0usize;
+            for entry in entries {
+                let fname = entry.file_name().to_ascii_lowercase();
+                if !fname.ends_with(".mes") || is_system_mes_name(Path::new(&fname)) {
+                    continue;
+                }
+                let Some(blob) = crate::engines::evb::read_evb_entry_bytes(&mut ef, &entry) else {
+                    continue;
+                };
+                let extracted = extract_mes_raw_dialogue_bytes(&blob);
+                if !extracted.is_empty() {
+                    if mes_by_name.insert(fname, extracted).is_some() {
+                        evb_superseded += 1;
                     }
+                    this_evb += 1;
+                    evb_mes_hits += 1;
                 }
             }
-            per_file_strings.push(extracted);
-            files_scanned += 1;
+            if this_evb > 0 {
+                if let Some(name) = evb_path.file_name().and_then(|s| s.to_str()) {
+                    notes.push(format!("{name} (EVB): {this_evb} virtual .mes script overrides"));
+                }
+            }
         }
+        if evb_superseded > 0 {
+            notes.push(format!(
+                "EVB overlay deduplicated {evb_superseded} superseded .mes scripts"
+            ));
+        }
+        let _ = evb_mes_hits;
 
         for (_name, blob) in pck_mes_blobs.iter().chain(tcd_mes_blobs.iter()) {
             let extracted = extract_mes_raw_dialogue_bytes(blob);
+            extra_file_strings.push(extracted);
+            extra_files_scanned += 1;
+        }
+
+        if !tcd_tct_lines.is_empty() {
+            extra_file_strings.push(tcd_tct_lines);
+            extra_files_scanned += tcd_tct_files;
+        }
+
+        let files_scanned = mes_by_name.len() + extra_files_scanned;
+        let mut sample_slices: Vec<Vec<u8>> = Vec::new();
+        for extracted in mes_by_name.values().chain(extra_file_strings.iter()) {
             for s in extracted.iter().take(8) {
                 if sample_slices.len() < 400 {
                     sample_slices.push(s.clone());
                 }
             }
-            per_file_strings.push(extracted);
-            files_scanned += 1;
-        }
-
-        if !tcd_tct_lines.is_empty() {
-            for s in tcd_tct_lines.iter().take(400) {
-                if sample_slices.len() < 400 {
-                    sample_slices.push(s.clone());
-                }
+            if sample_slices.len() >= 400 {
+                break;
             }
-            per_file_strings.push(tcd_tct_lines);
-            files_scanned += tcd_tct_files;
         }
 
         let refs: Vec<&[u8]> = sample_slices.iter().map(|v| v.as_slice()).collect();
@@ -217,7 +261,7 @@ impl EngineScanner for CircusScanner {
         notes.push(format!("Detected CIRCUS script encoding: {}", enc.name()));
 
         let mut counter = TextCounter::new();
-        for file_strs in &per_file_strings {
+        for file_strs in mes_by_name.values().chain(extra_file_strings.iter()) {
             for raw in file_strs {
                 let (decoded, _, _) = enc.decode(raw);
                 let cleaned = clean_circus_text(&decoded);
