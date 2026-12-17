@@ -7,6 +7,7 @@ pub mod asar;
 pub mod bgi;
 pub mod catsystem2;
 pub mod circus;
+pub mod debonosu;
 pub mod entis;
 pub mod escude;
 pub mod eushully;
@@ -77,6 +78,7 @@ pub fn primary_scanners() -> Vec<Box<dyn EngineScanner>> {
         Box::new(reallive::RealLiveScanner),
         Box::new(shiinario::ShiinaRioScanner),
         Box::new(entis::EntisScanner),
+        Box::new(debonosu::DebonosuScanner),
     ]
 }
 

@@ -3714,3 +3714,553 @@ fn test_tool_info_schema_runtime_cn_patch_and_probe_resolution() {
             .iter()
             .position(|p| p == &fake_exe_dir.join("krkr_vfs_probe_x64.dll")));
 }
+
+
+// ---------------------------------------------------------------------------
+// v0.1.2 tests: Debonosu Works (.pak + Lua 5.1 .scb) and Kirikiri multilingual
+// ---------------------------------------------------------------------------
+
+mod debonosu_tests {
+    use super::*;
+    use flate2::write::DeflateEncoder;
+    use vn_wordcount::engines::debonosu::{
+        clean_debonosu_text, extract_scb_dialogue_bytes, read_debonosu_pak_entry_bytes,
+        read_debonosu_pak_index,
+    };
+
+    fn deflate_raw(data: &[u8]) -> Vec<u8> {
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn encode_lua_abx(op: u32, a: u32, bx: u32) -> u32 {
+        (op & 0x3F) | ((a & 0xFF) << 6) | ((bx & 0x3FFFF) << 14)
+    }
+
+    fn encode_lua_abc(op: u32, a: u32, b: u32, c: u32) -> u32 {
+        (op & 0x3F) | ((a & 0xFF) << 6) | ((c & 0x1FF) << 14) | ((b & 0x1FF) << 23)
+    }
+
+    fn write_lua_str(buf: &mut Vec<u8>, s: &[u8]) {
+        let len = (s.len() + 1) as u32;
+        buf.extend_from_slice(&len.to_le_bytes());
+        buf.extend_from_slice(s);
+        buf.push(0);
+    }
+
+    /// Build a minimal valid Lua 5.1 bytecode chunk issuing `(func_name, [arg_bytes...])` calls.
+    fn build_lua51_scb(calls: &[(&str, &[&[u8]])]) -> Vec<u8> {
+        let mut consts: Vec<Vec<u8>> = Vec::new();
+        let mut intern = |bytes: &[u8]| -> u32 {
+            if let Some(pos) = consts.iter().position(|c| c.as_slice() == bytes) {
+                return pos as u32;
+            }
+            let idx = consts.len() as u32;
+            consts.push(bytes.to_vec());
+            idx
+        };
+
+        let mut code: Vec<u32> = Vec::new();
+        for (fname, args) in calls {
+            let fn_idx = intern(fname.as_bytes());
+            // OP_GETGLOBAL R(0) := Gbl[K(fn_idx)]
+            code.push(encode_lua_abx(5, 0, fn_idx));
+            for (i, arg) in args.iter().enumerate() {
+                let arg_idx = intern(arg);
+                // OP_LOADK R(1+i) := K(arg_idx)
+                code.push(encode_lua_abx(1, (1 + i) as u32, arg_idx));
+            }
+            // OP_CALL R(0), B = args.len() + 1, C = 1 (0 results)
+            code.push(encode_lua_abc(28, 0, (args.len() + 1) as u32, 1));
+        }
+        // OP_RETURN 0, 1
+        code.push(encode_lua_abc(30, 0, 1, 0));
+
+        let mut out = Vec::new();
+        // Lua 5.1 little-endian 32-bit int/size_t, 4-byte inst, 8-byte double
+        out.extend_from_slice(b"\x1bLua\x51\x00\x01\x04\x04\x04\x08\x00");
+        write_lua_str(&mut out, b"@script.lua");
+        out.extend_from_slice(&0u32.to_le_bytes()); // linedefined
+        out.extend_from_slice(&0u32.to_le_bytes()); // lastlinedefined
+        out.extend_from_slice(&[0u8, 0, 2, 16]); // nups, numparams, is_vararg, maxstack
+        out.extend_from_slice(&(code.len() as u32).to_le_bytes());
+        for ins in code {
+            out.extend_from_slice(&ins.to_le_bytes());
+        }
+        out.extend_from_slice(&(consts.len() as u32).to_le_bytes());
+        for c in consts {
+            out.push(4); // LUA_TSTRING
+            write_lua_str(&mut out, &c);
+        }
+        out.extend_from_slice(&0u32.to_le_bytes()); // nprotos
+        out.extend_from_slice(&0u32.to_le_bytes()); // nlines
+        out.extend_from_slice(&0u32.to_le_bytes()); // nlocs
+        out.extend_from_slice(&0u32.to_le_bytes()); // nups_dbg
+        out
+    }
+
+    /// Build a synthetic Debonosu Works `PAK\0` v6 archive containing files under a single `script/` dir.
+    fn build_debonosu_pak(dir_name: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut data_blob = Vec::new();
+        let mut idx_raw = Vec::new();
+
+        // Directory entry: attrs = 0x10, unpacked_size = child count
+        idx_raw.extend_from_slice(&0u64.to_le_bytes()); // offset
+        idx_raw.extend_from_slice(&(files.len() as u64).to_le_bytes()); // child count
+        idx_raw.extend_from_slice(&0u64.to_le_bytes()); // packed
+        idx_raw.extend_from_slice(&0x10u32.to_le_bytes()); // FILE_ATTRIBUTE_DIRECTORY
+        idx_raw.extend_from_slice(&[0u8; 24]); // 3x FILETIME
+        idx_raw.extend_from_slice(dir_name.as_bytes());
+        idx_raw.push(0);
+
+        for (fname, content) in files {
+            let packed = deflate_raw(content);
+            let off = data_blob.len() as u64;
+            data_blob.extend_from_slice(&packed);
+
+            idx_raw.extend_from_slice(&off.to_le_bytes());
+            idx_raw.extend_from_slice(&(content.len() as u64).to_le_bytes());
+            idx_raw.extend_from_slice(&(packed.len() as u64).to_le_bytes());
+            idx_raw.extend_from_slice(&0x20u32.to_le_bytes()); // FILE_ATTRIBUTE_ARCHIVE
+            idx_raw.extend_from_slice(&[0u8; 24]);
+            idx_raw.extend_from_slice(fname.as_bytes());
+            idx_raw.push(0);
+        }
+
+        let idx_packed = deflate_raw(&idx_raw);
+        let mut pak = Vec::new();
+        pak.extend_from_slice(b"PAK\0");
+        pak.extend_from_slice(&0x10u16.to_le_bytes()); // header_size
+        pak.extend_from_slice(&6u16.to_le_bytes()); // version 6
+        pak.extend_from_slice(&0u64.to_le_bytes()); // info_offset
+        pak.extend_from_slice(&0x18u64.to_le_bytes()); // info_hdr_size
+        pak.extend_from_slice(&1u32.to_le_bytes()); // root_count
+        pak.extend_from_slice(&(idx_raw.len() as u32).to_le_bytes());
+        pak.extend_from_slice(&(idx_packed.len() as u64).to_le_bytes());
+        pak.extend_from_slice(&idx_packed);
+        pak.extend_from_slice(&data_blob);
+        pak
+    }
+
+    #[test]
+    fn test_debonosu_pak_scb_override_and_ignore_backups() {
+        // Verify tag stripping
+        assert_eq!(
+            clean_debonosu_text("設定為[#cccc00]困難[]模式，獲得#0Ｇ！"),
+            "設定為困難模式，獲得Ｇ！"
+        );
+        assert_eq!(
+            clean_debonosu_text("火焰[ff6080]魔法[]/發動了！"),
+            "火焰魔法 發動了！"
+        );
+
+        // Build Big5-encoded game.pak (base) and patch.pak (overriding script/001.scb)
+        let enc_big5 = |s: &str| encoding_rs::BIG5.encode(s).0.into_owned();
+        let scb_base_001 = build_lua51_scb(&[
+            ("name", &[&enc_big5("艾莉絲")]),
+            ("_text", &[&enc_big5("這是舊版劇本的對話，應該被覆蓋。")]),
+            ("save", &[&enc_big5("序章")]),
+        ]);
+        let scb_base_002 = build_lua51_scb(&[
+            ("name", &[&enc_big5("萊恩")]),
+            ("_text", &[&enc_big5("雲朵在[#ffff00]天空[]緩緩飄過。")]),
+            ("select", &[&enc_big5("出發冒險"), &enc_big5("留在村莊")]),
+        ]);
+        let scb_patch_001 = build_lua51_scb(&[
+            ("name", &[&enc_big5("艾莉絲")]),
+            ("_text", &[&enc_big5("遠古遺跡中迴響著微風的聲音。")]),
+            ("Message", &[&enc_big5("獲得了新的稱號！")]),
+        ]);
+
+        // Verify low-level SCB extraction excludes `name`/`save`
+        let extracted = extract_scb_dialogue_bytes(&scb_patch_001).unwrap();
+        assert_eq!(extracted.len(), 2);
+
+        let game_pak = build_debonosu_pak(
+            "script",
+            &[("001.scb", &scb_base_001), ("002.scb", &scb_base_002)],
+        );
+        let patch_pak = build_debonosu_pak("script", &[("001.scb", &scb_patch_001)]);
+
+        // Verify low-level PAK parser
+        let mut cur = Cursor::new(&game_pak);
+        let arc = read_debonosu_pak_index(&mut cur).unwrap();
+        assert_eq!(arc.entries.len(), 2);
+        let raw_002 = read_debonosu_pak_entry_bytes(&mut cur, arc.data_start, &arc.entries[1]).unwrap();
+        assert_eq!(raw_002, scb_base_002);
+
+        // End-to-end scan with backup files & ignored directories present
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("game.pak"), &game_pak).unwrap();
+        std::fs::write(tmp.path().join("patch.pak"), &patch_pak).unwrap();
+        std::fs::write(tmp.path().join("lua5.1.dll"), b"stub").unwrap();
+        // Backup files & patch staging folders that MUST be ignored (no double-counting!)
+        std::fs::write(tmp.path().join("game.pak.bak"), &game_pak).unwrap();
+        let patch_files_dir = tmp.path().join("patch_files");
+        std::fs::create_dir_all(&patch_files_dir).unwrap();
+        std::fs::write(patch_files_dir.join("game.pak"), &game_pak).unwrap();
+        let cn_backup_dir = tmp.path().join("补丁");
+        std::fs::create_dir_all(&cn_backup_dir).unwrap();
+        std::fs::write(cn_backup_dir.join("old.pak"), &game_pak).unwrap();
+
+        let res =
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 10 }).unwrap();
+        assert_eq!(res.engine_id, "debonosu");
+        assert_eq!(res.engine_name, "Debonosu Works");
+        assert_eq!(res.status, ScanStatus::Supported);
+        assert_eq!(res.detected_language, DetectedLanguage::Chinese);
+        assert_eq!(res.files_scanned, 2);
+        // 5 lines total: 2 from patch/001.scb + 1 _text + 2 select options from game/002.scb
+        assert_eq!(res.line_count, 5);
+        // Base 001 line ("這是舊版劇本的對話，應該被覆蓋。") must NOT appear
+        assert!(!res.samples.iter().any(|s| s.contains("舊版")));
+        assert!(res.samples.iter().any(|s| s.contains("遠古遺跡中迴響著微風的聲音")));
+        assert!(res.samples.iter().any(|s| s.contains("雲朵在天空緩緩飄過")));
+        assert!(res
+            .notes
+            .iter()
+            .any(|n| n.contains("deduplicated 1 superseded")));
+
+        // Verify engine registry reports 27 engines including Debonosu Works
+        let info = vn_wordcount::tool_info();
+        assert_eq!(info.supported_engines_count, 27);
+        assert!(info.supported_engines.iter().any(|e| e == "Debonosu Works"));
+    }
+}
+
+mod kirikiri_multilang_tests {
+    use super::*;
+
+    fn write_psb_int_array(out: &mut Vec<u8>, vals: &[u32]) {
+        // Count width = 4 (tag 0x10), elem width = 4 (tag 0x10)
+        out.push(0x10);
+        out.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+        out.push(0x10);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn write_psb_list(out: &mut Vec<u8>, items: &[Vec<u8>]) {
+        out.push(0x20);
+        let mut offs = Vec::with_capacity(items.len());
+        let mut blob = Vec::new();
+        for item in items {
+            offs.push(blob.len() as u32);
+            blob.extend_from_slice(item);
+        }
+        write_psb_int_array(out, &offs);
+        out.extend_from_slice(&blob);
+    }
+
+    fn write_psb_dict(out: &mut Vec<u8>, pairs: &[(u32, Vec<u8>)]) {
+        out.push(0x21);
+        let keys: Vec<u32> = pairs.iter().map(|(k, _)| *k).collect();
+        let mut offs = Vec::with_capacity(pairs.len());
+        let mut blob = Vec::new();
+        for (_, val) in pairs {
+            offs.push(blob.len() as u32);
+            blob.extend_from_slice(val);
+        }
+        write_psb_int_array(out, &keys);
+        write_psb_int_array(out, &offs);
+        out.extend_from_slice(&blob);
+    }
+
+    fn psb_str_ref(idx: u32) -> Vec<u8> {
+        // tag 0x18 = 4-byte string index
+        let mut v = vec![0x18];
+        v.extend_from_slice(&idx.to_le_bytes());
+        v
+    }
+
+    /// Build a valid PSB v3 name trie for a small set of ASCII keys.
+    fn build_psb_names_blob(keys: &[&str]) -> Vec<u8> {
+        // Simple non-overlapping chain trie: node 0 is root; each key allocates fresh child nodes
+        // so `cur = base_off[parent] + ch` always recovers `ch = cur - a1[parent]`.
+        let mut a1: Vec<u32> = vec![0]; // value_offsets per node
+        let mut a2: Vec<u32> = vec![0]; // parent per node
+        let mut tails: Vec<u32> = Vec::with_capacity(keys.len());
+
+        for key in keys {
+            let mut parent = 0usize;
+            for &b in key.as_bytes() {
+                let ch = b as u32;
+                let next = a2.len() as u32;
+                // Ensure a1[parent] is set for this unique branch; root uses separate spacer nodes
+                if parent == 0 {
+                    // Allocate a unique 1-char intermediate? Wait: root's a1[0] is shared!
+                    // Simply set a1[0] = 1, reserve nodes 1..=255 for first-byte lookup!
+                    if a2.len() < 256 {
+                        a1[0] = 1;
+                        a1.resize(256, 0);
+                        a2.resize(256, 0);
+                    }
+                    let node = (1 + ch) as usize;
+                    a2[node] = 0;
+                    parent = node;
+                } else {
+                    // Fresh node for each subsequent byte; set a1[parent] = next - ch
+                    // (avoiding underflow by padding if next < ch)
+                    let mut target = next;
+                    if target < ch {
+                        let pad = (ch - target) as usize;
+                        a1.resize(a1.len() + pad, 0);
+                        a2.resize(a2.len() + pad, 0);
+                        target = ch;
+                    }
+                    a1[parent] = target - ch;
+                    a1.push(0);
+                    a2.push(parent as u32);
+                    parent = target as usize;
+                }
+            }
+            // Append null-terminator tail node: cur = a1[parent] + 0 -> wait, use ch=0 at fresh node!
+            let tail = a2.len() as u32;
+            a1[parent] = tail;
+            a1.push(0);
+            a2.push(parent as u32);
+            tails.push(tail);
+        }
+
+        let mut out = Vec::new();
+        write_psb_int_array(&mut out, &a1);
+        write_psb_int_array(&mut out, &a2);
+        write_psb_int_array(&mut out, &tails);
+        out
+    }
+
+    /// Build a synthetic KirikiriZ PSB v3 `.scn` buffer with `languages: ["jp", "cn"]` and
+    /// `scenes[0].texts` where CN slot has TC display (`slot[1]`) and SC backlog (`slot[3]`/`slot[4]`).
+    fn build_multilang_psb_scn(rows: &[(&str, &str, &str)]) -> Vec<u8> {
+        // Keys (all distinct first letters so root[1+ch] never collides):
+        // 0: "languages", 1: "scenes", 2: "texts"
+        let names_blob = build_psb_names_blob(&["languages", "scenes", "texts"]);
+
+        let mut strings: Vec<String> = vec!["jp".into(), "cn".into()];
+        let mut add_str = |s: &str| -> u32 {
+            let idx = strings.len() as u32;
+            strings.push(s.to_owned());
+            idx
+        };
+
+        let mut text_entries: Vec<Vec<u8>> = Vec::new();
+        for &(jp, tc_disp, sc_backlog) in rows {
+            let jp_idx = add_str(jp);
+            let tc_idx = add_str(tc_disp);
+            let sc_idx = add_str(sc_backlog);
+
+            let mut jp_slot = Vec::new();
+            write_psb_list(&mut jp_slot, &[vec![0x01], psb_str_ref(jp_idx), vec![0x04]]);
+
+            let mut cn_slot = Vec::new();
+            write_psb_list(
+                &mut cn_slot,
+                &[
+                    vec![0x01],
+                    psb_str_ref(tc_idx),
+                    vec![0x04],
+                    psb_str_ref(sc_idx),
+                    psb_str_ref(sc_idx),
+                ],
+            );
+
+            let mut lang_slots = Vec::new();
+            write_psb_list(&mut lang_slots, &[jp_slot, cn_slot]);
+
+            let mut tx = Vec::new();
+            write_psb_list(&mut tx, &[vec![0x01], lang_slots]);
+            text_entries.push(tx);
+        }
+
+        let mut texts_list = Vec::new();
+        write_psb_list(&mut texts_list, &text_entries);
+        let mut scene_dict = Vec::new();
+        write_psb_dict(&mut scene_dict, &[(2, texts_list)]);
+        let mut scenes_list = Vec::new();
+        write_psb_list(&mut scenes_list, &[scene_dict]);
+        let mut langs_list = Vec::new();
+        write_psb_list(&mut langs_list, &[psb_str_ref(0), psb_str_ref(1)]);
+
+        let mut root_dict = Vec::new();
+        write_psb_dict(&mut root_dict, &[(0, langs_list), (1, scenes_list)]);
+
+        let mut str_offs = Vec::new();
+        let mut str_data = Vec::new();
+        for s in &strings {
+            str_offs.push(str_data.len() as u32);
+            str_data.extend_from_slice(s.as_bytes());
+            str_data.push(0);
+        }
+        let mut str_offs_blob = Vec::new();
+        write_psb_int_array(&mut str_offs_blob, &str_offs);
+
+        let off_names = 40u32;
+        let off_strings = off_names + names_blob.len() as u32;
+        let off_strings_data = off_strings + str_offs_blob.len() as u32;
+        let off_entries = off_strings_data + str_data.len() as u32;
+
+        let mut psb = Vec::new();
+        psb.extend_from_slice(b"PSB\0");
+        psb.extend_from_slice(&3u16.to_le_bytes()); // version 3
+        psb.extend_from_slice(&0u16.to_le_bytes()); // encrypt 0
+        psb.extend_from_slice(&0u32.to_le_bytes()); // off_encrypt
+        psb.extend_from_slice(&off_names.to_le_bytes());
+        psb.extend_from_slice(&off_strings.to_le_bytes());
+        psb.extend_from_slice(&off_strings_data.to_le_bytes());
+        psb.extend_from_slice(&0u32.to_le_bytes()); // off_chunk_offsets
+        psb.extend_from_slice(&0u32.to_le_bytes()); // off_chunk_lengths
+        psb.extend_from_slice(&0u32.to_le_bytes()); // off_chunk_data
+        psb.extend_from_slice(&off_entries.to_le_bytes());
+        psb.extend_from_slice(&names_blob);
+        psb.extend_from_slice(&str_offs_blob);
+        psb.extend_from_slice(&str_data);
+        psb.extend_from_slice(&root_dict);
+        psb
+    }
+
+    fn build_xp3(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut xp3 = Vec::new();
+        xp3.extend_from_slice(b"XP3\r\n \n\x1a\x8bg\x01");
+        let idx_off_pos = xp3.len();
+        xp3.extend_from_slice(&0u64.to_le_bytes());
+
+        let mut raw_index = Vec::new();
+        for (name, payload) in entries {
+            let seg_off = xp3.len() as u64;
+            xp3.extend_from_slice(payload);
+
+            let u16_name: Vec<u16> = name.encode_utf16().collect();
+            let mut info = Vec::new();
+            info.extend_from_slice(&0u32.to_le_bytes()); // unencrypted
+            info.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            info.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            info.extend_from_slice(&(u16_name.len() as u16).to_le_bytes());
+            for u in u16_name {
+                info.extend_from_slice(&u.to_le_bytes());
+            }
+
+            let mut segm = Vec::new();
+            segm.extend_from_slice(&0u32.to_le_bytes()); // uncompressed
+            segm.extend_from_slice(&seg_off.to_le_bytes());
+            segm.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            segm.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+
+            let mut file_body = Vec::new();
+            file_body.extend_from_slice(b"info");
+            file_body.extend_from_slice(&(info.len() as u64).to_le_bytes());
+            file_body.extend_from_slice(&info);
+            file_body.extend_from_slice(b"segm");
+            file_body.extend_from_slice(&(segm.len() as u64).to_le_bytes());
+            file_body.extend_from_slice(&segm);
+
+            raw_index.extend_from_slice(b"File");
+            raw_index.extend_from_slice(&(file_body.len() as u64).to_le_bytes());
+            raw_index.extend_from_slice(&file_body);
+        }
+
+        let idx_off = xp3.len() as u64;
+        xp3[idx_off_pos..idx_off_pos + 8].copy_from_slice(&idx_off.to_le_bytes());
+        xp3.push(0); // uncompressed index
+        xp3.extend_from_slice(&(raw_index.len() as u64).to_le_bytes());
+        xp3.extend_from_slice(&raw_index);
+        xp3
+    }
+
+    #[test]
+    fn test_kirikiri_psb_tree_no_backlog_sc_tc_doubling() {
+        // Reproduces KirikiriZ PSB with `languages: ["jp", "cn"]` where display slot[1] is TC
+        // and backlog slot[3]/slot[4] retains untouched SC text: SC backlog must NOT double-count!
+        let psb = build_multilang_psb_scn(&[
+            (
+                "「おはよう、今日もとてもいい天気だね。」",
+                "「早安，今天也是非常棒的天氣呢，我們一起出門去聽音樂吧。」",
+                "「早安，今天也是非常棒的天气呢，我们一起出门去听音乐吧。」",
+            ),
+            (
+                "「そうだね、公園の桜が満開になっているよ。」",
+                "「沒錯，公園裡的櫻花已經全部開花了，真的讓人感覺很開心。」",
+                "「没错，公园里的樱花已经全部开花了，真的让人感觉很开心。」",
+            ),
+            (
+                "「それでは早く準備をして出発しよう。」",
+                "「那麼我們趕快準備好行李出發吧，時間已經不早了。」",
+                "「那么我们赶快准备好行李出发吧，时间已经不早了。」",
+            ),
+        ]);
+
+        let tmp = TempDir::new().unwrap();
+        let xp3 = build_xp3(&[("01.txt.scn", &psb)]);
+        std::fs::write(tmp.path().join("patch.xp3"), &xp3).unwrap();
+
+        let res =
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+        assert_eq!(res.engine_id, "kirikiri");
+        assert_eq!(res.status, ScanStatus::Supported);
+        assert_eq!(res.detected_language, DetectedLanguage::Mixed);
+
+        // JP: 16 + 18 + 16 = 50 chars; TC: 23 + 25 + 21 = 69 chars (NOT 138 from TC + SC!)
+        assert_eq!(res.total_chars_no_punct, 50);
+        assert_eq!(res.jp_chars_no_punct, 50);
+        assert_eq!(res.cn_chars_no_punct, 69);
+        assert_eq!(res.line_count, 3);
+        assert!(res.notes.iter().any(|n| n.starts_with("jp (primary): 50 chars")));
+        assert!(res.notes.iter().any(|n| n.starts_with("zh_tw: 69 chars")));
+    }
+
+    #[test]
+    fn test_kirikiri_multilang_ks_subtrees_and_patch_override_dedup() {
+        let base_xp3 = build_xp3(&[
+            (
+                "scenario/jp/01.ks",
+                "「雪が静かに降っているね。」[p]\n".as_bytes(),
+            ),
+            (
+                "scenario/sc/01.ks",
+                "「这是旧的简体中文脚本。」[p]\n".as_bytes(),
+            ),
+            (
+                "scenario/tc/01.ks",
+                "「窗外正在安靜地下著雪呢。」[p]\n".as_bytes(),
+            ),
+            (
+                "scenario/en/01.ks",
+                "\"Snow is falling quietly outside.\"[p]\n".as_bytes(),
+            ),
+        ]);
+        // patch.xp3 overrides ONLY `sc/01.ks`, leaving jp/tc/en intact
+        let patch_xp3 = build_xp3(&[(
+            "scenario/sc/01.ks",
+            "「外面正在安静地下着雪。」[p]\n".as_bytes(),
+        )]);
+
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("data.xp3"), &base_xp3).unwrap();
+        std::fs::write(tmp.path().join("patch.xp3"), &patch_xp3).unwrap();
+
+        let res =
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+        assert_eq!(res.engine_id, "kirikiri");
+        assert_eq!(res.status, ScanStatus::Supported);
+        assert_eq!(res.detected_language, DetectedLanguage::Mixed);
+        assert_eq!(res.files_scanned, 4);
+
+        // Primary = JP ("雪が静かに降っているね" = 11 chars)
+        assert_eq!(res.total_chars_no_punct, 11);
+        assert_eq!(res.jp_chars_no_punct, 11);
+        // CN schema bucket holds ONLY one Chinese variant (zh_cn = "外面正在安静地下着雪" = 10 chars),
+        // NEVER SC + TC summed (10 + 11 = 21)!
+        assert_eq!(res.cn_chars_no_punct, 10);
+
+        // Structured notes expose all 4 languages separately for Hygger Presence's language picker
+        assert!(res.notes.iter().any(|n| n.starts_with("jp (primary): 11 chars")));
+        assert!(res.notes.iter().any(|n| n.starts_with("zh_cn: 10 chars")));
+        assert!(res.notes.iter().any(|n| n.starts_with("zh_tw: 11 chars")));
+        assert!(res.notes.iter().any(|n| n.starts_with("en: 27 chars")));
+        assert!(res
+            .notes
+            .iter()
+            .any(|n| n.contains("deduplicated 1 superseded")));
+    }
+}

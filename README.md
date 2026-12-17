@@ -5,7 +5,7 @@ Read-only, in-memory visual novel script scanner and character counter written i
 ## Highlights
 
 - **Strictly Read-Only & In-Memory:** Scans game archives and script files directly in RAM without modifying, deleting, or extracting files into game directories.
-- **Broad Engine Coverage:** Pure-Rust scanners covering 26 visual novel and ADV engines (including Kirikiri / KAG / KrkrZ, AliceSoft System 4, Artemis, BGI / Ethornell, CatSystem2, CIRCUS, Entis GLS, Escude, Eushully, FAVORITE / FVP, Majiro, M-Tale, NeXAS, NScripter, NW.js / TyranoScript, Electron ASAR, QLIE, RealLive, Ren'Py, RPG Maker MV/MZ, ShiinaRio, SiglusEngine, Silky's Plus, Unity, WillPlus / AdvHD, and YU-RIS), plus external plaintext patch detection and live Kirikiri VFS streaming (`vfs-scan`).
+- **Broad Engine Coverage:** Pure-Rust scanners covering 27 visual novel and ADV engines (including Kirikiri / KAG / KrkrZ, AliceSoft System 4, Artemis, BGI / Ethornell, CatSystem2, CIRCUS, Debonosu Works, Entis GLS, Escude, Eushully, FAVORITE / FVP, Majiro, M-Tale, NeXAS, NScripter, NW.js / TyranoScript, Electron ASAR, QLIE, RealLive, Ren'Py, RPG Maker MV/MZ, ShiinaRio, SiglusEngine, Silky's Plus, Unity, WillPlus / AdvHD, and YU-RIS), plus external plaintext patch detection and live Kirikiri VFS streaming (`vfs-scan`).
 - **Script & Language Metrics:** Counts total characters, characters excluding punctuation, unique characters, Japanese/Chinese script breakdown, line counts, and evenly-spaced dialogue samples, plus runtime CN hook patch detection (`has_runtime_cn_patch`).
 - **Stable JSON Contract:** Versioned JSON output (`schema_version: 1`) designed for standalone CLI use and desktop host integration.
 

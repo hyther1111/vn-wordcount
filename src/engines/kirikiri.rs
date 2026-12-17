@@ -1,6 +1,6 @@
 //! Pure-Rust Kirikiri / KAG (`.xp3` v1/v2 + `.ks` + KrkrZ `.scn` PSB/MDF) scanner.
 
-use crate::count::{decode_bytes, EncodingHint, TextCounter};
+use crate::count::{decode_bytes, DetectedLanguage, EncodingHint, TextCounter};
 use crate::engines::EngineScanner;
 use crate::{is_ignored_dir_name, EngineConfidence, ScanError, ScanOptions, ScanResult, ScanStatus};
 use byteorder::{LittleEndian, ReadBytesExt};
@@ -118,6 +118,7 @@ impl EngineScanner for KirikiriScanner {
             source_id: usize,
             norm: String,
             basename: String,
+            path_lang: Option<&'static str>,
             src: ScriptSource,
         }
 
@@ -158,10 +159,12 @@ impl EngineScanner for KirikiriScanner {
                 continue;
             }
             let basename = virtual_basename(&norm).to_owned();
+            let path_lang = extract_krkr_path_lang(&norm);
             candidates.push(CandidateScript {
                 source_id: loose_source_id,
                 norm,
                 basename,
+                path_lang,
                 src: ScriptSource::Loose(p),
             });
         }
@@ -200,10 +203,12 @@ impl EngineScanner for KirikiriScanner {
                     }
                     for (norm, entry) in arc_map {
                         let basename = virtual_basename(&norm).to_owned();
+                        let path_lang = extract_krkr_path_lang(&norm);
                         candidates.push(CandidateScript {
                             source_id,
                             norm,
                             basename,
+                            path_lang,
                             src: ScriptSource::Xp3 {
                                 archive_path: xp3_path.clone(),
                                 entry,
@@ -232,23 +237,25 @@ impl EngineScanner for KirikiriScanner {
             }
         }
 
-        let mut counter = TextCounter::new();
+        let mut langs = KirikiriLanguages::default();
         let mut files_scanned = 0usize;
         let mut loose_encrypted = 0usize;
         let mut superseded_count = 0usize;
         let mut open_files: BTreeMap<PathBuf, File> = BTreeMap::new();
         let mut seen_vpaths: HashSet<String> = HashSet::new();
-        // Tracks basename -> source_id of the highest-priority readable script with that basename.
+        // Tracks (path_lang, basename) -> source_id of the highest-priority readable script.
         // Same-archive subdirectories share source_id and are NOT collapsed; lower-priority archives
-        // with the same basename ARE cleanly superseded.
-        let mut seen_basenames: HashMap<String, usize> = HashMap::new();
+        // with the same (path_lang, basename) ARE cleanly superseded without clobbering other
+        // language subtrees (e.g. patch `sc/01.ks` overrides `data/sc/01.ks` but not `data/jp/01.ks`).
+        let mut seen_basenames: HashMap<(Option<&'static str>, String), usize> = HashMap::new();
 
         for cand in &candidates {
             if seen_vpaths.contains(&cand.norm) {
                 superseded_count += 1;
                 continue;
             }
-            if let Some(&prev_src) = seen_basenames.get(&cand.basename) {
+            let base_key = (cand.path_lang, cand.basename.clone());
+            if let Some(&prev_src) = seen_basenames.get(&base_key) {
                 if prev_src != cand.source_id {
                     superseded_count += 1;
                     continue;
@@ -301,21 +308,17 @@ impl EngineScanner for KirikiriScanner {
             }
 
             seen_vpaths.insert(cand.norm.clone());
-            seen_basenames
-                .entry(cand.basename.clone())
-                .or_insert(cand.source_id);
+            seen_basenames.entry(base_key).or_insert(cand.source_id);
 
             if is_psb_or_mdf(&bytes) {
-                let before = counter.line_count;
-                if extract_psb_scn_dialogue(&bytes, &mut counter) && counter.line_count > before {
-                    files_scanned += 1;
-                } else if counter.line_count == before {
-                    // Valid PSB with no dialogue lines (e.g. macro/setup scn)
+                if extract_psb_scn_multilang(&bytes, cand.path_lang, &mut langs) {
                     files_scanned += 1;
                 }
             } else {
-                let text = decode_bytes(&bytes, EncodingHint::Auto);
-                parse_ks_script(&text, &mut counter);
+                let text = decode_krkr_text_stream(&bytes)
+                    .unwrap_or_else(|| decode_bytes(&bytes, EncodingHint::Auto));
+                let bucket_key = cand.path_lang.unwrap_or("");
+                langs.parse_ks_into(bucket_key, &text);
                 files_scanned += 1;
             }
         }
@@ -326,8 +329,9 @@ impl EngineScanner for KirikiriScanner {
             ));
         }
 
+        let finished = langs.finish();
         let files_encrypted_skipped = encrypted_script_entries + loose_encrypted + encrypted_archives;
-        let status = if counter.total_chars_no_punct > 0 {
+        let status = if finished.primary_counter.total_chars_no_punct > 0 {
             if encrypted_script_entries > 0 {
                 ScanStatus::PartialEncrypted
             } else {
@@ -357,17 +361,19 @@ impl EngineScanner for KirikiriScanner {
             self.display_name()
         };
 
-        Ok(ScanResult::from_counter(
+        let mut res = ScanResult::from_counter(
             game_dir,
             self.id(),
             display_name,
             status,
             files_scanned,
             files_encrypted_skipped,
-            &counter,
+            &finished.primary_counter,
             opts,
             notes,
-        ))
+        );
+        finished.report(&mut res);
+        Ok(res)
     }
 }
 
@@ -754,7 +760,7 @@ pub fn enumerate_xp3_script_candidates(game_dir: &Path) -> Xp3CandidatePlan {
     let mut encrypted_index_count = 0usize;
     let mut notes = Vec::new();
     let mut seen_vpaths: HashSet<String> = HashSet::new();
-    let mut seen_basenames: HashMap<String, usize> = HashMap::new();
+    let mut seen_basenames: HashMap<(Option<&'static str>, String), usize> = HashMap::new();
     let mut superseded = 0usize;
 
     for (idx, (_prio, xp3_path)) in xp3_files.iter().enumerate() {
@@ -790,18 +796,20 @@ pub fn enumerate_xp3_script_candidates(game_dir: &Path) -> Xp3CandidatePlan {
                 }
                 for (norm, entry) in arc_map {
                     let basename = virtual_basename(&norm).to_owned();
+                    let path_lang = extract_krkr_path_lang(&norm);
                     if seen_vpaths.contains(&norm) {
                         superseded += 1;
                         continue;
                     }
-                    if let Some(&prev_src) = seen_basenames.get(&basename) {
+                    let base_key = (path_lang, basename.clone());
+                    if let Some(&prev_src) = seen_basenames.get(&base_key) {
                         if prev_src != source_id {
                             superseded += 1;
                             continue;
                         }
                     }
                     seen_vpaths.insert(norm.clone());
-                    seen_basenames.entry(basename.clone()).or_insert(source_id);
+                    seen_basenames.entry(base_key).or_insert(source_id);
                     candidates.push(Xp3ScriptCandidate {
                         archive_name: archive_name.clone(),
                         archive_path: xp3_path.clone(),
@@ -853,7 +861,7 @@ pub fn enumerate_xp3_script_candidates(game_dir: &Path) -> Xp3CandidatePlan {
 pub fn parse_krkr_script_bytes(vpath: &str, bytes: &[u8], counter: &mut TextCounter) -> bool {
     let norm = normalize_virtual_path(vpath);
     if is_psb_or_mdf(bytes) {
-        return extract_psb_scn_dialogue(bytes, counter);
+        return extract_psb_scn_primary_into(bytes, counter);
     }
     if let Some(decoded_text) = decode_krkr_text_stream(bytes) {
         parse_ks_script(&decoded_text, counter);
@@ -1269,22 +1277,338 @@ fn extract_tag_attr(tag_body: &str, attr_name: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Rust M2 PSB / MDF (.scn) string-table extractor for KirikiriZ scripts
+// Per-language accounting for multilingual Kirikiri / KAG / KrkrZ titles
 // ---------------------------------------------------------------------------
 
-fn extract_psb_scn_dialogue(raw: &[u8], counter: &mut TextCounter) -> bool {
-    let owned: Vec<u8>;
-    let psb = if raw.starts_with(b"mdf\0") {
+/// Extract a canonical language code from a normalized virtual script path's directory segments
+/// (e.g., `scenario/jp/01.ks` -> `Some("jp")`, `sc/01.ks` -> `Some("zh_cn")`, `tc/01.ks` -> `Some("zh_tw")`).
+pub fn extract_krkr_path_lang(norm: &str) -> Option<&'static str> {
+    let mut parts: Vec<&str> = norm.split('/').collect();
+    if parts.len() <= 1 {
+        return None;
+    }
+    // Exclude the filename itself; inspect directory components from deepest to shallowest
+    parts.pop();
+    for seg in parts.into_iter().rev() {
+        if let Some(code) = normalize_lang_tag(seg) {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn normalize_lang_tag(raw: &str) -> Option<&'static str> {
+    let cleaned = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match cleaned.as_str() {
+        "jp" | "ja" | "ja_jp" | "jpn" | "japanese" => Some("jp"),
+        "sc" | "chs" | "zh_cn" | "zh_hans" | "schinese" | "cn_s" | "simplified"
+        | "simplified_chinese" => Some("zh_cn"),
+        "tc" | "cht" | "zh_tw" | "zh_hant" | "tchinese" | "cn_t" | "traditional"
+        | "traditional_chinese" => Some("zh_tw"),
+        "cn" | "zh" | "chinese" => Some("cn"),
+        "en" | "eng" | "en_us" | "en_gb" | "english" => Some("en"),
+        _ => None,
+    }
+}
+
+#[inline]
+fn is_sc_distinctive(c: char) -> bool {
+    matches!(
+        c,
+        '这' | '们' | '吗' | '没' | '还' | '让' | '给' | '谁' | '么' | '个' | '说' | '为' | '与'
+            | '虽' | '经' | '欢' | '对' | '错' | '觉' | '应' | '该' | '总' | '终' | '刚' | '现'
+            | '过' | '样' | '儿' | '开' | '关' | '听' | '问' | '写' | '读' | '买' | '卖' | '头'
+            | '脸' | '话' | '语' | '边' | '间' | '时' | '东' | '门' | '车' | '书' | '电' | '脑'
+            | '动' | '变' | '发' | '实' | '际' | '确' | '认' | '计' | '划' | '备' | '结' | '继'
+            | '续' | '离' | '进' | '轻' | '长' | '难' | '简' | '单' | '复' | '杂' | '蓝' | '绿'
+            | '爱' | '讨' | '厌' | '紧' | '张' | '兴' | '伤' | '饿' | '钱' | '妈' | '爷' | '风'
+            | '阳' | '树' | '园' | '师' | '亲' | '请' | '谢' | '节' | '场' | '处' | '华' | '龙'
+            | '马' | '鸟' | '鱼' | '鸡' | '从' | '讲' | '诉' | '记' | '许' | '论' | '设' | '证'
+            | '识' | '试' | '见' | '观' | '视' | '负' | '责' | '贵' | '费' | '转' | '轮' | '软'
+            | '较' | '输' | '闭' | '闻' | '队' | '阴' | '阶' | '随' | '隐' | '顺' | '须' | '顾'
+            | '顿' | '领' | '题' | '颜' | '颤' | '飞' | '饭' | '饱' | '馆' | '骂' | '验' | '骑'
+            | '骗' | '鲜' | '鸣' | '齐' | '齿' | '乐' | '团' | '点' | '体' | '国' | '学' | '会'
+            | '来' | '无'
+    )
+}
+
+#[inline]
+fn is_tc_distinctive(c: char) -> bool {
+    matches!(
+        c,
+        '這' | '們' | '嗎' | '沒' | '還' | '讓' | '給' | '誰' | '麼' | '個' | '說' | '為' | '與'
+            | '雖' | '經' | '歡' | '對' | '錯' | '覺' | '應' | '該' | '總' | '終' | '剛' | '現'
+            | '過' | '樣' | '兒' | '開' | '關' | '聽' | '問' | '寫' | '讀' | '買' | '賣' | '頭'
+            | '臉' | '話' | '語' | '邊' | '間' | '時' | '東' | '門' | '車' | '書' | '電' | '腦'
+            | '動' | '變' | '發' | '實' | '際' | '確' | '認' | '計' | '劃' | '備' | '結' | '繼'
+            | '續' | '離' | '進' | '輕' | '長' | '難' | '簡' | '單' | '複' | '雜' | '藍' | '綠'
+            | '愛' | '討' | '厭' | '緊' | '張' | '興' | '傷' | '餓' | '錢' | '媽' | '爺' | '風'
+            | '陽' | '樹' | '園' | '師' | '親' | '請' | '謝' | '節' | '場' | '處' | '華' | '龍'
+            | '馬' | '鳥' | '魚' | '雞' | '從' | '講' | '訴' | '記' | '許' | '論' | '設' | '證'
+            | '識' | '試' | '見' | '觀' | '視' | '負' | '責' | '貴' | '費' | '轉' | '輪' | '軟'
+            | '較' | '輸' | '閉' | '聞' | '隊' | '陰' | '階' | '隨' | '隱' | '順' | '須' | '顧'
+            | '頓' | '領' | '題' | '顏' | '顫' | '飛' | '飯' | '飽' | '館' | '罵' | '驗' | '騎'
+            | '騙' | '鮮' | '鳴' | '齊' | '齒' | '樂' | '團' | '點' | '體' | '國' | '學' | '會'
+            | '來' | '無'
+    )
+}
+
+#[derive(Default)]
+struct LangBucket {
+    counter: TextCounter,
+    sc_markers: u64,
+    tc_markers: u64,
+}
+
+impl LangBucket {
+    fn push_line(&mut self, line: &str) {
+        if self.counter.push_line(line) {
+            for c in line.chars() {
+                if is_sc_distinctive(c) {
+                    self.sc_markers += 1;
+                } else if is_tc_distinctive(c) {
+                    self.tc_markers += 1;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct KirikiriLanguages {
+    buckets: BTreeMap<String, LangBucket>,
+}
+
+impl KirikiriLanguages {
+    fn push_line(&mut self, lang: &str, line: &str) {
+        self.buckets
+            .entry(lang.to_owned())
+            .or_default()
+            .push_line(line);
+    }
+
+    fn parse_ks_into(&mut self, lang: &str, text: &str) {
+        let bucket = self.buckets.entry(lang.to_owned()).or_default();
+        let before = bucket.counter.line_count;
+        parse_ks_script(text, &mut bucket.counter);
+        if bucket.counter.line_count > before {
+            for c in text.chars() {
+                if is_sc_distinctive(c) {
+                    bucket.sc_markers += 1;
+                } else if is_tc_distinctive(c) {
+                    bucket.tc_markers += 1;
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> FinishedKirikiriLanguages {
+        self.buckets.retain(|_, b| b.counter.total_chars_no_punct > 0);
+
+        // If a generic `"cn"` bucket exists and SC or TC strongly dominates, refine its label
+        // to `"zh_cn"` or `"zh_tw"` (only if that refined bucket does not already exist).
+        if let Some(cn_bucket) = self.buckets.remove("cn") {
+            let refined = if cn_bucket.tc_markers >= 10
+                && cn_bucket.tc_markers >= cn_bucket.sc_markers.saturating_mul(3)
+                && !self.buckets.contains_key("zh_tw")
+            {
+                "zh_tw"
+            } else if cn_bucket.sc_markers >= 10
+                && cn_bucket.sc_markers >= cn_bucket.tc_markers.saturating_mul(3)
+                && !self.buckets.contains_key("zh_cn")
+            {
+                "zh_cn"
+            } else {
+                "cn"
+            };
+            self.buckets.insert(refined.to_owned(), cn_bucket);
+        }
+
+        // If untagged `""` only holds tiny UI/setup remnants (< 1% of the largest named language bucket)
+        // alongside real multilingual buckets, drop it so we don't emit a spurious `base` language entry.
+        let named_max = self
+            .buckets
+            .iter()
+            .filter(|(k, _)| !k.is_empty())
+            .map(|(_, b)| b.counter.total_chars_no_punct)
+            .max()
+            .unwrap_or(0);
+        if named_max >= 100 {
+            if let Some(base) = self.buckets.get("") {
+                if base.counter.total_chars_no_punct.saturating_mul(100) < named_max {
+                    self.buckets.remove("");
+                }
+            }
+        }
+
+        if self.buckets.len() <= 1 {
+            let (primary, bucket) = self
+                .buckets
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| (String::new(), LangBucket::default()));
+            return FinishedKirikiriLanguages {
+                primary,
+                primary_counter: bucket.counter,
+                others: BTreeMap::new(),
+            };
+        }
+
+        // Multi-language Kirikiri title: prefer `"jp"`, then `""` (base), else highest line count.
+        let primary = if self.buckets.contains_key("jp") {
+            "jp".to_owned()
+        } else if self.buckets.contains_key("") {
+            String::new()
+        } else {
+            self.buckets
+                .iter()
+                .max_by_key(|(_, b)| b.counter.line_count)
+                .map(|(k, _)| k.clone())
+                .unwrap_or_default()
+        };
+
+        let primary_bucket = self.buckets.remove(&primary).unwrap_or_default();
+        let others = self
+            .buckets
+            .into_iter()
+            .map(|(k, b)| (k, b.counter))
+            .collect();
+
+        FinishedKirikiriLanguages {
+            primary,
+            primary_counter: primary_bucket.counter,
+            others,
+        }
+    }
+}
+
+struct FinishedKirikiriLanguages {
+    primary: String,
+    primary_counter: TextCounter,
+    others: BTreeMap<String, TextCounter>,
+}
+
+impl FinishedKirikiriLanguages {
+    fn report(&self, result: &mut ScanResult) {
+        if self.others.is_empty() {
+            return;
+        }
+
+        // Order languages deterministically: jp, zh_cn, zh_tw, cn, en, then any others.
+        let mut ordered: Vec<(&str, &TextCounter, bool)> = Vec::new();
+        ordered.push((&self.primary, &self.primary_counter, true));
+        for (name, c) in &self.others {
+            ordered.push((name.as_str(), c, false));
+        }
+        ordered.sort_by_key(|(name, _, _)| match *name {
+            "jp" => (0u8, *name),
+            "zh_cn" => (1, *name),
+            "zh_tw" => (2, *name),
+            "cn" => (3, *name),
+            "en" => (4, *name),
+            "" => (5, *name),
+            _ => (6, *name),
+        });
+
+        let mut jp: Option<(u64, u64)> = None;
+        let mut cn: Option<(u64, u64)> = None;
+
+        for (name, c, is_primary) in ordered {
+            let lang = match name {
+                "jp" => DetectedLanguage::Japanese,
+                "zh_cn" | "zh_tw" | "cn" => DetectedLanguage::Chinese,
+                "en" => DetectedLanguage::English,
+                _ => c.detected_language(),
+            };
+            let label = if name.is_empty() {
+                match lang {
+                    DetectedLanguage::Japanese => "jp",
+                    DetectedLanguage::Chinese => "cn",
+                    DetectedLanguage::English => "en",
+                    _ => "base",
+                }
+            } else {
+                name
+            };
+            let total = c.total_chars_no_punct;
+            let unique = c.unique_chars_no_punct;
+            let primary_suffix = if is_primary {
+                result.detected_language = lang;
+                " (primary)"
+            } else {
+                ""
+            };
+            result.notes.push(format!(
+                "{label}{primary_suffix}: {total} chars, {unique} unique, {} lines",
+                c.line_count
+            ));
+
+            // Schema-1 script buckets: record at most ONE Chinese variant (zh_cn before zh_tw before cn),
+            // never summing Simplified + Traditional Chinese together.
+            match lang {
+                DetectedLanguage::Japanese if jp.is_none() => jp = Some((total, unique)),
+                DetectedLanguage::Chinese if cn.is_none() => cn = Some((total, unique)),
+                _ => {}
+            }
+        }
+
+        if let Some((total, unique)) = jp {
+            result.jp_chars_no_punct = total;
+            result.unique_jp_chars_no_punct = unique;
+        }
+        if let Some((total, unique)) = cn {
+            result.cn_chars_no_punct = total;
+            result.unique_cn_chars_no_punct = unique;
+        }
+        if jp.is_some() && cn.is_some() {
+            result.detected_language = DetectedLanguage::Mixed;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust M2 PSB / MDF (.scn) tree & string-table extractor for KirikiriZ
+// ---------------------------------------------------------------------------
+
+fn decompress_psb_if_mdf(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.starts_with(b"mdf\0") {
         if raw.len() < 10 {
-            return false;
+            return None;
         }
         let mut dec = ZlibDecoder::new(Cursor::new(&raw[8..]));
         let mut out = Vec::new();
-        if dec.read_to_end(&mut out).is_err() {
+        dec.read_to_end(&mut out).ok()?;
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn extract_psb_scn_primary_into(raw: &[u8], counter: &mut TextCounter) -> bool {
+    let mut langs = KirikiriLanguages::default();
+    if !extract_psb_scn_multilang(raw, None, &mut langs) {
+        return false;
+    }
+    // For single-counter streaming callers (`vfs-scan`), merge only the primary language bucket.
+    let owned = decompress_psb_if_mdf(raw);
+    let psb = owned.as_deref().unwrap_or(raw);
+    if let Some(true) = extract_psb_tree_primary_only(psb, counter) {
+        return true;
+    }
+    extract_psb_string_table_fallback(psb, counter)
+}
+
+fn extract_psb_scn_multilang(
+    raw: &[u8],
+    path_lang: Option<&'static str>,
+    langs: &mut KirikiriLanguages,
+) -> bool {
+    let owned = decompress_psb_if_mdf(raw);
+    let psb = if raw.starts_with(b"mdf\0") {
+        let Some(ref o) = owned else {
             return false;
-        }
-        owned = out;
-        &owned[..]
+        };
+        o.as_slice()
     } else {
         raw
     };
@@ -1295,21 +1619,340 @@ fn extract_psb_scn_dialogue(raw: &[u8], counter: &mut TextCounter) -> bool {
 
     let version = u16::from_le_bytes([psb[4], psb[5]]);
     let encrypt = u16::from_le_bytes([psb[6], psb[7]]);
-    if encrypt != 0 || version < 2 || version > 4 {
+    if encrypt != 0 || !(2..=4).contains(&version) {
         return false;
     }
 
-    // Header layout for PSB v2/v3/v4:
-    // 0x00: "PSB\0"
-    // 0x04: version (u16), encrypt (u16)
-    // 0x08: offset_encrypt (u32)
-    // 0x0C: offset_names (u32)
-    // 0x10: offset_strings (u32) -- integer array of string offsets
-    // 0x14: offset_strings_data (u32) -- null-terminated UTF-8 strings blob
-    // 0x18: offset_chunk_offsets (u32)
-    // 0x1C: offset_chunk_lengths (u32)
-    // 0x20: offset_chunk_data (u32)
-    // 0x24: offset_entries (u32)
+    // Prefer structured M2 PSB scene tree extraction (`root["languages"]`, `root["scenes"][*]["texts"]`
+    // and `["selects"]`) so multi-language slots are separated cleanly and redundant backlog copies
+    // (`slot[3]`/`slot[4]`) are never double-counted alongside display text (`slot[1]`).
+    if let Some(true) = extract_psb_tree_multilang(psb, path_lang, langs) {
+        return true;
+    }
+
+    // Fallback for minimal / non-scene PSB files without a `scenes` tree.
+    let bucket_key = path_lang.unwrap_or("");
+    let bucket = langs.buckets.entry(bucket_key.to_owned()).or_default();
+    extract_psb_string_table_fallback(psb, &mut bucket.counter)
+}
+
+struct PsbView<'a> {
+    buf: &'a [u8],
+    names: Vec<String>,
+    strings: Vec<&'a str>,
+    off_entries: usize,
+}
+
+impl<'a> PsbView<'a> {
+    fn parse(psb: &'a [u8]) -> Option<Self> {
+        if !psb.starts_with(b"PSB\0") || psb.len() < 40 {
+            return None;
+        }
+        let off_names = u32::from_le_bytes(psb[0x0C..0x10].try_into().unwrap()) as usize;
+        let off_strings = u32::from_le_bytes(psb[0x10..0x14].try_into().unwrap()) as usize;
+        let off_strings_data = u32::from_le_bytes(psb[0x14..0x18].try_into().unwrap()) as usize;
+        let off_entries = u32::from_le_bytes(psb[0x24..0x28].try_into().unwrap()) as usize;
+
+        if off_names >= psb.len()
+            || off_strings >= psb.len()
+            || off_strings_data >= psb.len()
+            || off_entries >= psb.len()
+        {
+            return None;
+        }
+
+        let names = read_psb_names(psb, off_names)?;
+        let (str_offsets, _) = read_psb_int_array_with_end(psb, off_strings)?;
+        let mut strings = Vec::with_capacity(str_offsets.len());
+        for rel_off in str_offsets {
+            let start = off_strings_data.saturating_add(rel_off as usize);
+            if start >= psb.len() {
+                strings.push("");
+                continue;
+            }
+            let end = memchr::memchr(0, &psb[start..])
+                .map(|i| start + i)
+                .unwrap_or(psb.len());
+            strings.push(std::str::from_utf8(&psb[start..end]).unwrap_or(""));
+        }
+
+        Some(Self {
+            buf: psb,
+            names,
+            strings,
+            off_entries,
+        })
+    }
+
+    fn read_str(&self, pos: usize) -> Option<&'a str> {
+        let tag = *self.buf.get(pos)?;
+        if !(0x15..=0x18).contains(&tag) {
+            return None;
+        }
+        let w = (tag - 0x14) as usize;
+        let slice = self.buf.get(pos + 1..pos + 1 + w)?;
+        let idx = read_le_uint(slice) as usize;
+        self.strings.get(idx).copied()
+    }
+
+    fn read_list(&self, pos: usize) -> Option<Vec<usize>> {
+        if *self.buf.get(pos)? != 0x20 {
+            return None;
+        }
+        let (offs, base) = read_psb_int_array_with_end(self.buf, pos + 1)?;
+        let mut out = Vec::with_capacity(offs.len());
+        for o in offs {
+            let p = base.checked_add(o as usize)?;
+            if p < self.buf.len() {
+                out.push(p);
+            }
+        }
+        Some(out)
+    }
+
+    fn dict_get(&self, pos: usize, key_name: &str) -> Option<usize> {
+        if *self.buf.get(pos)? != 0x21 {
+            return None;
+        }
+        let (keys, pos2) = read_psb_int_array_with_end(self.buf, pos + 1)?;
+        let (offs, base) = read_psb_int_array_with_end(self.buf, pos2)?;
+        if keys.len() != offs.len() {
+            return None;
+        }
+        for (k, o) in keys.into_iter().zip(offs.into_iter()) {
+            if self.names.get(k as usize).is_some_and(|n| n == key_name) {
+                let p = base.checked_add(o as usize)?;
+                if p < self.buf.len() {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn read_psb_names(psb: &[u8], off_names: usize) -> Option<Vec<String>> {
+    let (a1, p2) = read_psb_int_array_with_end(psb, off_names)?;
+    let (a2, p3) = read_psb_int_array_with_end(psb, p2)?;
+    let (a3, _) = read_psb_int_array_with_end(psb, p3)?;
+
+    let mut names = Vec::with_capacity(a3.len());
+    for tail in a3 {
+        let mut chars: Vec<u8> = Vec::new();
+        let mut cur = tail as usize;
+        let mut steps = 0usize;
+        while cur != 0 && steps < 256 {
+            let &parent_u64 = a2.get(cur)?;
+            let parent = parent_u64 as usize;
+            let &base_off = a1.get(parent)?;
+            let ch = (cur as u64).wrapping_sub(base_off);
+            if ch > 0 && ch < 256 {
+                chars.push(ch as u8);
+            }
+            cur = parent;
+            steps += 1;
+        }
+        chars.reverse();
+        names.push(String::from_utf8_lossy(&chars).into_owned());
+    }
+    Some(names)
+}
+
+fn resolve_psb_slot_lang(
+    root_langs: &[String],
+    slot_idx: usize,
+    total_slots: usize,
+    path_lang: Option<&'static str>,
+) -> String {
+    if let Some(raw_lang) = root_langs.get(slot_idx) {
+        if let Some(norm) = normalize_lang_tag(raw_lang) {
+            return norm.to_owned();
+        }
+        let cleaned = raw_lang.trim().to_ascii_lowercase().replace('-', "_");
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    if total_slots <= 1 {
+        return path_lang.unwrap_or("").to_owned();
+    }
+    format!("slot_{slot_idx}")
+}
+
+fn extract_psb_tree_multilang(
+    psb: &[u8],
+    path_lang: Option<&'static str>,
+    langs: &mut KirikiriLanguages,
+) -> Option<bool> {
+    let view = PsbView::parse(psb)?;
+    let scenes_off = view.dict_get(view.off_entries, "scenes")?;
+    let scenes = view.read_list(scenes_off)?;
+
+    let root_langs: Vec<String> = view
+        .dict_get(view.off_entries, "languages")
+        .and_then(|off| view.read_list(off))
+        .map(|items| {
+            items
+                .into_iter()
+                .filter_map(|p| view.read_str(p).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for scene_off in scenes {
+        if let Some(texts_off) = view.dict_get(scene_off, "texts") {
+            if let Some(texts) = view.read_list(texts_off) {
+                for tx_off in texts {
+                    let Some(tx_items) = view.read_list(tx_off) else {
+                        continue;
+                    };
+                    let Some(&slots_off) = tx_items.get(1) else {
+                        continue;
+                    };
+                    let Some(slots) = view.read_list(slots_off) else {
+                        continue;
+                    };
+                    let total_slots = slots.len();
+                    for (slot_idx, slot_off) in slots.into_iter().enumerate() {
+                        let Some(slot_items) = view.read_list(slot_off) else {
+                            continue;
+                        };
+                        // M2 PSB slot layout: `[display_name, dialogue_text, char_count, backlog_copy?, alt_copy?]`.
+                        // Always read `slot[1]` (primary displayed text) only, falling back to `slot[3]`
+                        // only if `slot[1]` is absent or empty, so backlog copies never double-count.
+                        let raw_text = slot_items
+                            .get(1)
+                            .and_then(|&p| view.read_str(p))
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| {
+                                slot_items
+                                    .get(3)
+                                    .and_then(|&p| view.read_str(p))
+                                    .filter(|s| !s.trim().is_empty())
+                            });
+                        let Some(raw_text) = raw_text else {
+                            continue;
+                        };
+                        let cleaned = clean_psb_text(raw_text);
+                        if !cleaned.is_empty() {
+                            let bucket = resolve_psb_slot_lang(
+                                &root_langs,
+                                slot_idx,
+                                total_slots,
+                                path_lang,
+                            );
+                            langs.push_line(&bucket, &cleaned);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(selects_off) = view.dict_get(scene_off, "selects") {
+            if let Some(selects) = view.read_list(selects_off) {
+                for sel_off in selects {
+                    if let Some(texts_off) = view
+                        .dict_get(sel_off, "texts")
+                        .or_else(|| view.dict_get(sel_off, "language"))
+                    {
+                        if let Some(items) = view.read_list(texts_off) {
+                            let total_slots = items.len();
+                            for (slot_idx, item_off) in items.into_iter().enumerate() {
+                                let raw_choice = view.read_str(item_off).or_else(|| {
+                                    view.read_list(item_off)
+                                        .and_then(|sub| sub.first().and_then(|&p| view.read_str(p)))
+                                });
+                                if let Some(raw_choice) = raw_choice {
+                                    let cleaned = clean_psb_text(raw_choice);
+                                    if !cleaned.is_empty() {
+                                        let bucket = resolve_psb_slot_lang(
+                                            &root_langs,
+                                            slot_idx,
+                                            total_slots,
+                                            path_lang,
+                                        );
+                                        langs.push_line(&bucket, &cleaned);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some(text_off) = view.dict_get(sel_off, "text") {
+                        if let Some(raw_choice) = view.read_str(text_off) {
+                            let cleaned = clean_psb_text(raw_choice);
+                            if !cleaned.is_empty() {
+                                let bucket = resolve_psb_slot_lang(&root_langs, 0, 1, path_lang);
+                                langs.push_line(&bucket, &cleaned);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Some(true)
+}
+
+fn extract_psb_tree_primary_only(psb: &[u8], counter: &mut TextCounter) -> Option<bool> {
+    let view = PsbView::parse(psb)?;
+    let scenes_off = view.dict_get(view.off_entries, "scenes")?;
+    let scenes = view.read_list(scenes_off)?;
+
+    for scene_off in scenes {
+        if let Some(texts_off) = view.dict_get(scene_off, "texts") {
+            if let Some(texts) = view.read_list(texts_off) {
+                for tx_off in texts {
+                    let Some(tx_items) = view.read_list(tx_off) else {
+                        continue;
+                    };
+                    let Some(&slots_off) = tx_items.get(1) else {
+                        continue;
+                    };
+                    let Some(slots) = view.read_list(slots_off) else {
+                        continue;
+                    };
+                    let Some(&slot0) = slots.first() else {
+                        continue;
+                    };
+                    let Some(slot_items) = view.read_list(slot0) else {
+                        continue;
+                    };
+                    let raw_text = slot_items
+                        .get(1)
+                        .and_then(|&p| view.read_str(p))
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            slot_items
+                                .get(3)
+                                .and_then(|&p| view.read_str(p))
+                                .filter(|s| !s.trim().is_empty())
+                        });
+                    if let Some(raw_text) = raw_text {
+                        let cleaned = clean_psb_text(raw_text);
+                        if !cleaned.is_empty() {
+                            counter.push_line(&cleaned);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(true)
+}
+
+fn extract_psb_string_table_fallback(psb: &[u8], counter: &mut TextCounter) -> bool {
+    if !psb.starts_with(b"PSB\0") || psb.len() < 40 {
+        return false;
+    }
+
+    let version = u16::from_le_bytes([psb[4], psb[5]]);
+    let encrypt = u16::from_le_bytes([psb[6], psb[7]]);
+    if encrypt != 0 || !(2..=4).contains(&version) {
+        return false;
+    }
+
     let off_strings = u32::from_le_bytes(psb[0x10..0x14].try_into().unwrap()) as usize;
     let off_strings_data = u32::from_le_bytes(psb[0x14..0x18].try_into().unwrap()) as usize;
 
@@ -1317,13 +1960,10 @@ fn extract_psb_scn_dialogue(raw: &[u8], counter: &mut TextCounter) -> bool {
         return false;
     }
 
-    let Some(str_offsets) = read_psb_int_array(psb, off_strings) else {
+    let Some((str_offsets, _)) = read_psb_int_array_with_end(psb, off_strings) else {
         return false;
     };
 
-    // Collect PSB string-table dialogue entries and deduplicate within this file ignoring
-    // whitespace (KirikiriZ PSB tables often store both a `\u{3000}` line-wrapped textbox copy
-    // and an unwrapped/bilingual backlog copy of the exact same sentence!).
     let mut seen_names: HashSet<String> = HashSet::new();
     let mut bilingual_candidates: Vec<(String, String, String)> = Vec::new();
     let mut mono_candidates: Vec<String> = Vec::new();
@@ -1357,7 +1997,6 @@ fn extract_psb_scn_dialogue(raw: &[u8], counter: &mut TextCounter) -> bool {
     let strip_ws = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
     let mut seen_in_file: HashSet<String> = HashSet::new();
 
-    // Process bilingual entries first so their JP half suppresses any `\u{3000}`-wrapped JP duplicate
     for (raw_bilingual, cn_part, jp_part) in bilingual_candidates {
         let jp_key = strip_ws(&jp_part);
         let cn_key = strip_ws(&cn_part);
@@ -1381,7 +2020,7 @@ fn extract_psb_scn_dialogue(raw: &[u8], counter: &mut TextCounter) -> bool {
     true
 }
 
-fn read_psb_int_array(buf: &[u8], pos: usize) -> Option<Vec<u64>> {
+fn read_psb_int_array_with_end(buf: &[u8], pos: usize) -> Option<(Vec<u64>, usize)> {
     if pos >= buf.len() {
         return None;
     }
@@ -1413,7 +2052,7 @@ fn read_psb_int_array(buf: &[u8], pos: usize) -> Option<Vec<u64>> {
         out.push(read_le_uint(&buf[p..p + elem_width]));
         p += elem_width;
     }
-    Some(out)
+    Some((out, p))
 }
 
 fn read_le_uint(bytes: &[u8]) -> u64 {
