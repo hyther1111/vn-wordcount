@@ -1,0 +1,57 @@
+# vn-wordcount
+
+Read-only, in-memory visual novel script scanner and character counter written in Rust (`GPL-3.0-or-later`).
+
+## Highlights
+
+- **Strictly Read-Only & In-Memory:** Scans game archives and script files directly in RAM without modifying, deleting, or extracting files into game directories.
+- **Broad Engine Coverage:** Pure-Rust scanners covering 26 visual novel and ADV engines (including Kirikiri / KAG / KrkrZ, AliceSoft System 4, Artemis, BGI / Ethornell, CatSystem2, CIRCUS, Entis GLS, Escude, Eushully, FAVORITE / FVP, Majiro, M-Tale, NeXAS, NScripter, NW.js / TyranoScript, Electron ASAR, QLIE, RealLive, Ren'Py, RPG Maker MV/MZ, ShiinaRio, SiglusEngine, Silky's Plus, Unity, WillPlus / AdvHD, and YU-RIS), plus external plaintext patch detection and live Kirikiri VFS streaming (`vfs-scan`).
+- **Script & Language Metrics:** Counts total characters, characters excluding punctuation, unique characters, Japanese/Chinese script breakdown, line counts, and evenly-spaced dialogue samples, plus runtime CN hook patch detection (`has_runtime_cn_patch`).
+- **Stable JSON Contract:** Versioned JSON output (`schema_version: 1`) designed for standalone CLI use and desktop host integration.
+
+## CLI Usage
+
+```bash
+# Print tool version, JSON schema version, and supported engines
+vn-wordcount info --json
+
+# Scan a single game directory
+vn-wordcount scan "C:\Games\SampleVN" --sample 15
+vn-wordcount scan "C:\Games\SampleVN" --sample 5 --json
+
+# Batch-scan a library directory or games.json manifest
+vn-wordcount batch "C:\Games\Library" --sample 5
+
+# Inspect extensions, file sizes, and magic bytes in a game directory
+vn-wordcount inspect "C:\Games\SampleVN"
+
+# Stream decrypted Kirikiri2 / KirikiriZ scripts over a Named Pipe (read-only)
+vn-wordcount vfs-scan "C:\Games\SampleKirikiriVN" --json
+```
+
+## Standalone Release Layout
+
+Release archives (`vn-wordcount-win64.zip`) are self-contained and resolve architecture-matched Kirikiri VFS probes relative to the running executable (`probes\` first, then the executable directory):
+
+```text
+vn-wordcount.exe
+probes/
+  krkr_vfs_probe_x86.dll
+  krkr_vfs_probe_x64.dll
+```
+
+## Building from Source
+
+Requires Rust (`stable-x86_64-pc-windows-msvc`) plus the `i686-pc-windows-msvc` target for the 32-bit Kirikiri VFS probe DLL:
+
+```powershell
+# Run workspace tests
+cargo test --workspace
+
+# Build release binaries, package dist/vn-wordcount-win64.zip, and generate dist/manifest.json
+.\pack-release.ps1
+```
+
+## License
+
+GNU General Public License v3.0 or later (`GPL-3.0-or-later`). See [LICENSE](LICENSE).

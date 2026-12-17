@@ -1,0 +1,24 @@
+[package]
+name = "krkr-vfs-probe"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "In-memory Kirikiri2 / KirikiriZ VFS stream probe DLL for vn-wordcount"
+
+[lib]
+name = "krkr_vfs_probe"
+crate-type = ["cdylib"]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }

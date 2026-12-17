@@ -1,0 +1,30 @@
+# Rust / Cargo build outputs
+/target/
+target/
+**/*.rs.bk
+*.pdb
+
+# Release packaging outputs
+/dist/
+dist/
+
+# Logs, temporary files, and local scan outputs/dumps
+*.log
+*.tmp
+*.bak
+*.dump
+output.txt
+batch_*.txt
+batch_*.json
+scan_*.txt
+scan_*.json
+*_dump.txt
+*_dump.json
+
+# Environment / secrets / OS / IDE artifacts
+.env
+.env.*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
