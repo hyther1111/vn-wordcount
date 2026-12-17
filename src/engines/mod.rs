@@ -21,6 +21,7 @@ pub mod nwjs;
 pub mod plain_patch;
 pub mod qlie;
 pub mod reallive;
+pub mod renpy;
 pub mod rpa;
 pub mod rpgmaker;
 pub mod shiinario;

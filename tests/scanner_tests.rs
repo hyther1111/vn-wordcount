@@ -851,6 +851,300 @@ label start:
     assert_eq!(res.jp_chars_no_punct, res.total_chars_no_punct);
 }
 
+mod renpy_compiled {
+    use super::*;
+    use std::fs;
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
+        z.write_all(data).unwrap();
+        z.finish().unwrap()
+    }
+
+    fn string(s: &str) -> Vec<u8> {
+        let mut out = vec![b'X'];
+        out.extend((s.len() as u32).to_le_bytes());
+        out.extend(s.as_bytes());
+        out
+    }
+
+    fn object(class: &str, fields: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut out = format!("crenpy.ast\n{class}\n").into_bytes();
+        out.extend(b")\x81N}("); // NEWOBJ, (None, slot dict)
+        for (name, value) in fields {
+            out.extend(string(name));
+            out.extend(value);
+        }
+        out.extend(b"u\x86b");
+        out
+    }
+
+    fn say(what: &str) -> Vec<u8> {
+        object(
+            "Say",
+            &[("what", string(what)), ("who", string("speaker_id"))],
+        )
+    }
+
+    fn menu(caption: &str) -> Vec<u8> {
+        let mut items = vec![b']'];
+        items.extend(string(caption));
+        items.extend(string("隠された条件式"));
+        items.extend(b"]\x87a");
+        object("Menu", &[("items", items)])
+    }
+
+    fn script(protocol: u8, nodes: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = b"}](".to_vec();
+        for node in nodes {
+            body.extend(node);
+        }
+        body.extend(b"e\x86.");
+        let mut pickle = vec![0x80, protocol];
+        if protocol >= 4 {
+            pickle.push(0x95);
+            pickle.extend((body.len() as u64).to_le_bytes());
+        }
+        pickle.extend(body);
+        zlib(&pickle)
+    }
+
+    fn rpc2(first: &[u8], second: &[u8]) -> Vec<u8> {
+        let mut data = b"RENPY RPC2".to_vec();
+        data.resize(46, 0);
+        for (i, blob) in [first, second].iter().enumerate() {
+            if blob.is_empty() {
+                continue;
+            }
+            let offset = data.len() as u32;
+            for (j, n) in [i as u32 + 1, offset, blob.len() as u32].iter().enumerate() {
+                let start = 10 + i * 12 + j * 4;
+                data[start..start + 4].copy_from_slice(&n.to_le_bytes());
+            }
+            data.extend(*blob);
+        }
+        data
+    }
+
+    fn archive(payload: &[u8], reversed: bool) -> Vec<u8> {
+        let offset = 34u32;
+        let size = payload.len() as u32;
+        let mut index = b"\x80\x02}".to_vec();
+        index.extend(string("game/story.rpyc"));
+        index.push(b']');
+        for n in if reversed {
+            [size, offset]
+        } else {
+            [offset, size]
+        } {
+            index.push(b'J');
+            index.extend((n ^ 42).to_le_bytes());
+        }
+        index.extend(b"\x86as.");
+        let mut rpa = format!("RPA-3.0 {:016x} 0000002a\n", offset + size).into_bytes();
+        rpa.extend(payload);
+        rpa.extend(zlib(&index));
+        rpa
+    }
+
+    fn scan(dir: &TempDir) -> vn_wordcount::ScanResult {
+        scan_game_dir_with_options(dir.path(), &ScanOptions { sample_count: 10 }).unwrap()
+    }
+
+    #[test]
+    fn rpc2_archive_uses_one_slot_and_only_story_fields() {
+        let mut block = vec![b']'];
+        block.extend(say(
+            "{i}雨{/i}が{w}{color=#fff}{rb}降る{/rb}{rt}ふる{/rt}{/color}{fast}ね！",
+        ));
+        block.push(b'a');
+        block.extend(menu("森へ進もう"));
+        block.push(b'a');
+        let first = script(
+            5,
+            &[
+                object("Label", &[("block", block)]),
+                object("Python", &[("what", string("非表示の文字列"))]),
+                object("Screen", &[("block", say("非表示の画面"))]),
+                say("images/scene.png"),
+                string("無関係な文字列"),
+            ],
+        );
+        let second = script(4, &[say("別のスロットです。")]);
+        for reversed in [false, true] {
+            let dir = TempDir::new().unwrap();
+            fs::write(
+                dir.path().join("story.rpa"),
+                archive(&rpc2(&first, &second), reversed),
+            )
+            .unwrap();
+            let res = scan(&dir);
+            assert_eq!(res.engine_id, "renpy");
+            assert_eq!(res.status, ScanStatus::Supported);
+            assert_eq!(res.line_count, 2);
+            assert_eq!(res.total_chars_no_punct, 10);
+            assert_eq!(res.samples, ["雨が 降るね！", "森へ進もう"]);
+        }
+    }
+
+    #[test]
+    fn v1_and_archived_compiled_scripts_yield_to_source() {
+        let dir = TempDir::new().unwrap();
+        let compiled = script(2, &[say("静かな朝です。")]);
+        fs::write(dir.path().join("story.rpyc"), &compiled).unwrap();
+        assert_eq!(scan(&dir).samples, ["静かな朝です。"]);
+        fs::write(dir.path().join("story.rpa"), archive(&compiled, false)).unwrap();
+        fs::write(
+            dir.path().join("story.rpy"),
+            "label start:\n    \"曇りの朝です。\"",
+        )
+        .unwrap();
+        let res = scan(&dir);
+        assert_eq!(res.files_scanned, 1);
+        assert_eq!(res.samples, ["曇りの朝です。"]);
+    }
+
+    #[test]
+    fn translations_use_separate_counters_and_only_referenced_choices() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("story.rpyc"),
+            script(3, &[say("雪が降ります。"), menu("山へ行く")]),
+        )
+        .unwrap();
+        let mut block = vec![b']'];
+        block.extend(say("今天下雪了。"));
+        block.push(b'a');
+        let cn = script(
+            4,
+            &[
+                object(
+                    "Translate",
+                    &[("block", block), ("language", string("zh_cn"))],
+                ),
+                object(
+                    "TranslateString",
+                    &[("old", string("山へ行く")), ("new", string("上山"))],
+                ),
+                object(
+                    "TranslateString",
+                    &[("old", string("画面設定")), ("new", string("屏幕设置"))],
+                ),
+            ],
+        );
+        let tl = dir.path().join("tl/zh_cn");
+        fs::create_dir_all(&tl).unwrap();
+        fs::write(tl.join("story.rpyc"), cn).unwrap();
+        let more = script(
+            5,
+            &[
+                object(
+                    "TranslateSay",
+                    &[
+                        ("what", string("Snow is falling.")),
+                        ("language", string("en")),
+                    ],
+                ),
+                object(
+                    "TranslateSay",
+                    &[
+                        ("what", string("窗外正在下雪。")),
+                        ("language", string("zh_tw")),
+                    ],
+                ),
+            ],
+        );
+        fs::write(dir.path().join("extra.rpyc"), rpc2(b"bad", &more)).unwrap();
+        let res = scan(&dir);
+        assert_eq!(res.files_scanned, 3);
+        assert_eq!(res.detected_language, DetectedLanguage::Mixed);
+        assert_eq!(res.line_count, 2);
+        assert_eq!(res.total_chars_no_punct, 10);
+        assert_eq!(res.unique_chars_no_punct, 10);
+        assert_eq!(res.jp_chars_no_punct, 10);
+        assert_eq!(res.cn_chars_no_punct, 7);
+        assert_eq!(res.unique_cn_chars_no_punct, 7);
+        assert!(res.notes.iter().any(|s| s.contains("en: 13 chars")));
+        assert!(res.notes.iter().any(|s| s.contains("zh_tw: 6 chars")));
+    }
+
+    #[test]
+    fn corrupt_scripts_do_not_leak_partial_counts_or_hide_good_scripts() {
+        let dir = TempDir::new().unwrap();
+        let mut bad = rpc2(b"opaque", &[]);
+        bad[14..18].copy_from_slice(&u32::MAX.to_le_bytes());
+        fs::write(dir.path().join("bad.rpyc"), bad).unwrap();
+        let mut partial = b"\x80\x02]".to_vec();
+        partial.extend(say("不完全なデータ"));
+        partial.extend(b"a\x8d\xff\xff\xff\xff\xff\xff\xff\xff");
+        fs::write(dir.path().join("short.rpyc"), zlib(&partial)).unwrap();
+        let res = scan(&dir);
+        assert_eq!(res.status, ScanStatus::EncryptedUnsupported);
+        assert_eq!(res.files_encrypted_skipped, 2);
+        assert_eq!(res.total_chars_no_punct, 0);
+        fs::write(
+            dir.path().join("good.rpyc"),
+            script(2, &[say("星を見よう。")]),
+        )
+        .unwrap();
+        assert_eq!(scan(&dir).samples, ["星を見よう。"]);
+    }
+
+    #[test]
+    fn plaintext_translations_override_compiled_and_ignore_ui_strings() {
+        let dir = TempDir::new().unwrap();
+        let tl = dir.path().join("game/tl/zh_cn");
+        fs::create_dir_all(&tl).unwrap();
+        fs::write(
+            dir.path().join("game/start.rpy"),
+            r#"
+label start:
+    "鳥が鳴いた。"
+    menu:
+        "外へ行く" if ready:
+            jump outside
+"#,
+        )
+        .unwrap();
+        fs::write(tl.join("start.rpyc"), script(3, &[say("这是旧的翻译。")])).unwrap();
+        fs::write(
+            tl.join("start.rpy"),
+            r#"
+translate zh_cn scene_a:
+    "鸟叫了。"
+translate zh_cn strings:
+    old "外へ行く"
+    new "出门"
+    old "音量"
+    new "调节音量"
+"#,
+        )
+        .unwrap();
+        let res = scan(&dir);
+        assert_eq!(res.files_scanned, 2);
+        assert_eq!(res.total_chars_no_punct, 9);
+        assert_eq!(res.cn_chars_no_punct, 5);
+    }
+
+    #[test]
+    fn memo_cycles_and_inert_reductions_are_safe() {
+        let dir = TempDir::new().unwrap();
+        let mut pickle =
+            b"\x80\x05]\x94(h\x00cunknown\ncall\n)R\x8c\x09renpy.ast\x8c\x03Say\x93)\x81}".to_vec();
+        pickle.extend(string("what"));
+        pickle.extend(string("青い海です。"));
+        pickle.extend(b"sbe.");
+        fs::write(dir.path().join("memo.rpyc"), zlib(&pickle)).unwrap();
+        assert_eq!(scan(&dir).samples, ["青い海です。"]);
+        fs::write(
+            dir.path().join("memo.rpyc"),
+            script(4, &[object("Screen", &[])]),
+        )
+        .unwrap();
+        assert_eq!(scan(&dir).status, ScanStatus::Unknown);
+    }
+}
+
 #[test]
 fn test_kirikiri_yuzu_chunk_index_and_crawl_refs() {
     // 1. Verify YuzuSoft `Yuzu` chunk precedes MD5-named `File` chunk and recovers UTF-16LE name

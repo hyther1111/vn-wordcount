@@ -3,8 +3,19 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$PreviousFlags = $env:CARGO_ENCODED_RUSTFLAGS
 Push-Location $RepoRoot
 try {
+    # Keep local source and dependency paths out of embedded Rust panic messages.
+    # Cargo's encoded form preserves spaces in paths.
+    $Flags = @()
+    if ($PreviousFlags) { $Flags += $PreviousFlags }
+    elseif ($env:RUSTFLAGS) { $Flags += $env:RUSTFLAGS -split '\s+' }
+    $Flags += "--remap-path-prefix=$RepoRoot=/src"
+    $Flags += "--remap-path-prefix=$HOME=/home"
+    if ($env:CARGO_HOME) { $Flags += "--remap-path-prefix=$env:CARGO_HOME=/cargo" }
+    $env:CARGO_ENCODED_RUSTFLAGS = $Flags -join [char]31
+
     Write-Host "[1/5] Building release vn-wordcount.exe (x86_64-pc-windows-msvc)..."
     cargo build --release --bin vn-wordcount --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw "cargo build vn-wordcount failed with exit code $LASTEXITCODE" }
@@ -107,5 +118,6 @@ try {
     Write-Host "  Version : $ToolVersion (schema=$SchemaVersion, engines=$SupportedEnginesCount)"
 }
 finally {
+    $env:CARGO_ENCODED_RUSTFLAGS = $PreviousFlags
     Pop-Location
 }

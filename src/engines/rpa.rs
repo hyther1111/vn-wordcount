@@ -1,15 +1,18 @@
-//! Pure-Rust Ren'Py (`.rpa` RPA-2.0 / RPA-3.0 / RPA-3.2 + loose `.rpy` script) scanner.
-//!
-//! Includes a self-contained pure-Rust Python pickle (protocols 0–5) index reader for `.rpa`
-//! archives with zero external dependencies beyond `flate2`.
+//! Ren'Py archive discovery, RPA indexes, and plaintext script parsing.
 
+use super::renpy::{
+    compiled_header, path_language,
+    pickle::{self, Value},
+    Dialogue, ScriptText,
+};
 use crate::count::{clean_dialogue_line, decode_bytes, EncodingHint, TextCounter};
 use crate::engines::EngineScanner;
-use crate::{is_ignored_dir_name, EngineConfidence, ScanError, ScanOptions, ScanResult, ScanStatus};
-use flate2::read::ZlibDecoder;
-use std::collections::{BTreeMap, HashMap};
+use crate::{
+    is_ignored_dir_name, EngineConfidence, ScanError, ScanOptions, ScanResult, ScanStatus,
+};
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -81,7 +84,7 @@ impl EngineScanner for RenpyScanner {
         if !find_loose_rpy_files(game_dir).is_empty() {
             return Some(EngineConfidence::High);
         }
-        None
+        (!rpas.is_empty()).then_some(EngineConfidence::Low)
     }
 
     fn scan(&self, game_dir: &Path, opts: &ScanOptions) -> Result<ScanResult, ScanError> {
@@ -89,7 +92,6 @@ impl EngineScanner for RenpyScanner {
         let rpa_files = find_rpa_archives(game_dir);
         let loose_rpys = find_loose_rpy_files(game_dir);
 
-        #[derive(Clone)]
         enum RpySource {
             Rpa {
                 archive_path: PathBuf,
@@ -98,124 +100,124 @@ impl EngineScanner for RenpyScanner {
             Loose(PathBuf),
         }
 
-        // Virtual normalized path -> RpySource (loose `.rpy` overrides `.rpa`)
-        let mut scripts: BTreeMap<String, RpySource> = BTreeMap::new();
-        let mut rpa_read_errors = 0usize;
-
-        for rpa_path in &rpa_files {
-            let Ok(mut f) = File::open(rpa_path) else {
-                continue;
-            };
-            match read_rpa_index(&mut f) {
+        let mut scripts: BTreeMap<String, (bool, RpySource)> = BTreeMap::new();
+        // Key by source path, so a loose or archived source always wins over
+        // the matching compiled script. At equal priority loose files win.
+        let mut register = |mut path: String, source| {
+            let compiled = path.ends_with(".rpyc");
+            if compiled {
+                path.pop();
+            }
+            if !is_candidate_rpy_script(&path) {
+                return;
+            }
+            if compiled && matches!(scripts.get(&path), Some((false, _))) {
+                return;
+            }
+            scripts.insert(path, (compiled, source));
+        };
+        let mut errors = 0;
+        for archive_path in &rpa_files {
+            match File::open(archive_path)
+                .map_err(ScanError::from)
+                .and_then(|mut f| read_rpa_index(&mut f))
+            {
                 Ok(entries) => {
-                    let mut rpy_hits = 0usize;
                     for entry in entries {
-                        let norm = normalize_rpy_vpath(&entry.name);
-                        if !is_candidate_rpy_script(&norm) {
-                            continue;
-                        }
-                        scripts.insert(
-                            norm,
+                        register(
+                            normalize_rpy_vpath(&entry.name),
                             RpySource::Rpa {
-                                archive_path: rpa_path.clone(),
+                                archive_path: archive_path.clone(),
                                 entry,
                             },
                         );
-                        rpy_hits += 1;
-                    }
-                    if rpy_hits > 0 {
-                        let rel = rpa_path
-                            .strip_prefix(game_dir)
-                            .unwrap_or(rpa_path)
-                            .to_string_lossy()
-                            .into_owned();
-                        notes.push(format!("{rel}: {rpy_hits} .rpy scripts"));
                     }
                 }
                 Err(e) => {
-                    rpa_read_errors += 1;
-                    if let Some(fname) = rpa_path.file_name().and_then(|s| s.to_str()) {
-                        notes.push(format!("{fname}: unreadable RPA index ({e})"));
+                    errors += 1;
+                    if let Some(name) = archive_path.file_name().and_then(|s| s.to_str()) {
+                        notes.push(format!("{name}: unreadable RPA index ({e})"));
                     }
                 }
             }
         }
-
         let game_sub = game_dir.join("game");
-        let loose_base = if game_sub.is_dir() {
-            game_sub.as_path()
-        } else {
-            game_dir
-        };
-
-        for p in &loose_rpys {
+        for p in loose_rpys {
             let rel = p
-                .strip_prefix(loose_base)
+                .strip_prefix(&game_sub)
                 .or_else(|_| p.strip_prefix(game_dir))
-                .unwrap_or(p)
-                .to_string_lossy()
-                .into_owned();
-            let norm = normalize_rpy_vpath(&rel);
-            if !is_candidate_rpy_script(&norm) {
-                continue;
-            }
-            scripts.insert(norm, RpySource::Loose(p.clone()));
+                .unwrap_or(&p);
+            register(
+                normalize_rpy_vpath(&rel.to_string_lossy()),
+                RpySource::Loose(p),
+            );
         }
 
-        let mut counter = TextCounter::new();
-        let mut files_scanned = 0usize;
-        let mut open_files: BTreeMap<PathBuf, File> = BTreeMap::new();
-
-        for src in scripts.values() {
+        let mut dialogue = Dialogue::default();
+        let mut files_scanned = 0;
+        let mut open_files = BTreeMap::new();
+        for (path, (compiled, src)) in scripts {
             let bytes = match src {
-                RpySource::Loose(p) => match std::fs::read(p) {
-                    Ok(b) => b,
-                    Err(_) => continue,
-                },
+                RpySource::Loose(p) => File::open(p)
+                    .and_then(|f| {
+                        let mut bytes = Vec::new();
+                        f.take((64 << 20) + 1).read_to_end(&mut bytes)?;
+                        Ok(bytes)
+                    })
+                    .ok()
+                    .filter(|b| b.len() <= 64 << 20),
                 RpySource::Rpa {
                     archive_path,
                     entry,
-                } => {
-                    let f = match open_files.entry(archive_path.clone()) {
-                        std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
-                        std::collections::btree_map::Entry::Vacant(v) => match File::open(archive_path) {
-                            Ok(file) => v.insert(file),
-                            Err(_) => continue,
-                        },
-                    };
-                    match read_rpa_entry_bytes(f, entry) {
-                        Ok(b) => b,
-                        Err(_) => continue,
-                    }
-                }
+                } => open_files
+                    .entry(archive_path.clone())
+                    .or_insert_with(|| File::open(archive_path).ok())
+                    .as_mut()
+                    .and_then(|f| read_rpa_entry_bytes(f, &entry).ok()),
             };
-            let text = decode_bytes(&bytes, EncodingHint::Auto);
-            parse_rpy_script(&text, &mut counter);
+            let Some(bytes) = bytes else {
+                errors += 1;
+                continue;
+            };
+            if compiled {
+                if !dialogue.compiled(&path, &bytes) {
+                    errors += 1;
+                    continue;
+                }
+            } else {
+                let text = decode_bytes(&bytes, EncodingHint::Auto);
+                parse_source(&text, path_language(&path), |lang, event| {
+                    dialogue.record(lang, event)
+                });
+            }
             files_scanned += 1;
         }
-
-        let status = if counter.total_chars_no_punct > 0 {
+        let languages = dialogue.finish();
+        let status = if languages.counter.total_chars_no_punct > 0 {
             ScanStatus::Supported
-        } else if !rpa_files.is_empty() {
-            if files_scanned == 0 {
-                notes.push("RPA archives contain compiled .rpyc only (no plaintext .rpy scripts)".into());
-            }
+        } else if errors > 0 && files_scanned == 0 {
             ScanStatus::EncryptedUnsupported
         } else {
             ScanStatus::Unknown
         };
-
-        Ok(ScanResult::from_counter(
+        if errors > 0 {
+            notes.push(format!(
+                "Skipped {errors} unreadable Ren'Py archives or scripts"
+            ));
+        }
+        let mut result = ScanResult::from_counter(
             game_dir,
             self.id(),
             self.display_name(),
             status,
             files_scanned,
-            rpa_read_errors,
-            &counter,
+            errors,
+            &languages.counter,
             opts,
             notes,
-        ))
+        );
+        languages.report(&mut result);
+        Ok(result)
     }
 }
 
@@ -225,8 +227,7 @@ fn find_rpa_archives(game_dir: &Path) -> Vec<PathBuf> {
         .max_depth(3)
         .into_iter()
         .filter_entry(|e| {
-            e.depth() == 0
-                || (!is_ignored_dir_name(e.path()) && !is_renpy_engine_dir(e.path()))
+            e.depth() == 0 || (!is_ignored_dir_name(e.path()) && !is_renpy_engine_dir(e.path()))
         })
         .flatten()
     {
@@ -253,11 +254,9 @@ fn find_loose_rpy_files(game_dir: &Path) -> Vec<PathBuf> {
     };
 
     for entry in WalkDir::new(&search_root)
-        .max_depth(4)
         .into_iter()
         .filter_entry(|e| {
-            e.depth() == 0
-                || (!is_ignored_dir_name(e.path()) && !is_renpy_engine_dir(e.path()))
+            e.depth() == 0 || (!is_ignored_dir_name(e.path()) && !is_renpy_engine_dir(e.path()))
         })
         .flatten()
     {
@@ -266,7 +265,7 @@ fn find_loose_rpy_files(game_dir: &Path) -> Vec<PathBuf> {
                 .path()
                 .extension()
                 .and_then(|s| s.to_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case("rpy"))
+                .is_some_and(|s| s.eq_ignore_ascii_case("rpy") || s.eq_ignore_ascii_case("rpyc"))
         {
             found.push(entry.into_path());
         }
@@ -276,13 +275,12 @@ fn find_loose_rpy_files(game_dir: &Path) -> Vec<PathBuf> {
 }
 
 fn is_renpy_engine_dir(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| {
-            s.eq_ignore_ascii_case("renpy")
-                || s.eq_ignore_ascii_case("lib")
-                || s.eq_ignore_ascii_case("cache")
-        })
+    path.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
+        s.eq_ignore_ascii_case("renpy")
+            || s.eq_ignore_ascii_case("lib")
+            || s.eq_ignore_ascii_case("cache")
+            || s.eq_ignore_ascii_case("saves")
+    })
 }
 
 fn has_rpa_magic(path: &Path) -> bool {
@@ -290,36 +288,30 @@ fn has_rpa_magic(path: &Path) -> bool {
         return false;
     };
     let mut m = [0u8; 8];
-    f.read_exact(&mut m).is_ok()
-        && (&m == b"RPA-3.0 " || &m == b"RPA-2.0 " || &m == b"RPA-3.2 ")
+    f.read_exact(&mut m).is_ok() && (&m == b"RPA-3.0 " || &m == b"RPA-2.0 " || &m == b"RPA-3.2 ")
 }
 
 fn normalize_rpy_vpath(name: &str) -> String {
     name.replace('\\', "/")
         .trim_start_matches("./")
         .to_ascii_lowercase()
+        .trim_start_matches("game/")
+        .to_owned()
 }
 
 fn is_candidate_rpy_script(norm: &str) -> bool {
     if !norm.ends_with(".rpy") {
         return false;
     }
-    // Skip engine / translation / UI definition scripts
-    if norm.starts_with("renpy/")
-        || norm.contains("/renpy/")
-        || norm.starts_with("tl/")
-        || norm.contains("/tl/")
-    {
+    if norm.split('/').any(|part| part == "renpy") {
         return false;
     }
     let base = norm.rsplit('/').next().unwrap_or(norm);
     let stem = base.strip_suffix(".rpy").unwrap_or(base);
-    if stem.starts_with("00") {
-        return false;
-    }
     !matches!(
         stem,
         "options"
+            | "system"
             | "gui"
             | "screens"
             | "styles"
@@ -350,7 +342,7 @@ pub fn read_rpa_index<R: Read + Seek>(reader: &mut R) -> Result<Vec<RpaEntry>, S
 
     let mut header_line = String::new();
     {
-        let mut br = BufReader::new(reader.by_ref());
+        let mut br = BufReader::new(reader.by_ref()).take(257);
         let mut raw_line = Vec::new();
         let n = br.read_until(b'\n', &mut raw_line)?;
         if n == 0 || n > 256 {
@@ -402,7 +394,9 @@ pub fn read_rpa_index<R: Read + Seek>(reader: &mut R) -> Result<Vec<RpaEntry>, S
             (off, k)
         }
         other => {
-            return Err(ScanError::Parse(format!("unsupported RPA version: {other}")));
+            return Err(ScanError::Parse(format!(
+                "unsupported RPA version: {other}"
+            )));
         }
     };
 
@@ -415,64 +409,64 @@ pub fn read_rpa_index<R: Read + Seek>(reader: &mut R) -> Result<Vec<RpaEntry>, S
     let mut comp = vec![0u8; comp_len];
     reader.read_exact(&mut comp)?;
 
-    let mut dec = ZlibDecoder::new(Cursor::new(&comp));
-    let mut pickle_bytes = Vec::new();
-    dec.read_to_end(&mut pickle_bytes)
-        .map_err(|e| ScanError::Parse(format!("RPA zlib index error: {e}")))?;
-
-    let val = parse_pickle(&pickle_bytes)?;
-    let PickleVal::Dict(map) = val else {
+    let pickle_bytes = pickle::inflate(&comp)
+        .ok_or_else(|| ScanError::Parse("invalid or oversized RPA zlib index".into()))?;
+    let p = pickle::parse(&pickle_bytes)
+        .ok_or_else(|| ScanError::Parse("invalid RPA pickle".into()))?;
+    let Value::Dict(map) = &p.values[p.root] else {
         return Err(ScanError::Parse("RPA pickle root is not a dict".into()));
     };
 
-    let mut entries = Vec::with_capacity(map.len());
-    for (k, v) in map {
-        let name = match k {
-            PickleVal::Str(s) => s,
-            PickleVal::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
-            _ => continue,
-        };
-        let PickleVal::List(items) = v else {
+    let mut entries = Vec::with_capacity(map.len() / 2);
+    let mut swapped = None;
+    let mut budget = 64usize << 20;
+    for pair in map.chunks_exact(2) {
+        let Some(name) = p.text(pair[0]) else {
             continue;
         };
-        let Some(first) = items.into_iter().next() else {
+        let Some(&first) = p.seq(pair[1]).first() else {
             continue;
         };
-        let tuple_elems = match first {
-            PickleVal::Tuple(t) | PickleVal::List(t) => t,
-            _ => continue,
-        };
-        if tuple_elems.len() < 2 {
-            continue;
-        }
-        let Some(raw_off) = tuple_elems[0].as_u64() else {
+        let [off, len, tail @ ..] = p.seq(first) else {
             continue;
         };
-        let Some(raw_len) = tuple_elems[1].as_u64() else {
+        let (Value::Int(raw_off), Value::Int(raw_len)) = (&p.values[*off], &p.values[*len]) else {
             continue;
         };
-        let prefix = if tuple_elems.len() >= 3 {
-            match &tuple_elems[2] {
-                PickleVal::Bytes(b) => b.clone(),
-                PickleVal::Str(s) => s.as_bytes().to_vec(),
-                _ => Vec::new(),
+        let prefix = tail.first().and_then(|&id| p.bytes(id)).unwrap_or_default();
+        budget = budget
+            .checked_sub(name.len() + prefix.len())
+            .ok_or_else(|| ScanError::Parse("expanded RPA index too large".into()))?;
+        let offset = raw_off ^ key;
+        let length = raw_len ^ key;
+        // Some packers reverse the two index columns. Require positive
+        // script magic at one position before changing the archive layout.
+        if swapped.is_none() && prefix.is_empty() && name.to_ascii_lowercase().ends_with(".rpyc") {
+            let mut probe = |at| {
+                let mut header = [0; 10];
+                reader.seek(SeekFrom::Start(at)).is_ok()
+                    && reader.read_exact(&mut header).is_ok()
+                    && compiled_header(&header)
+            };
+            if probe(offset) {
+                swapped = Some(false);
+            } else if probe(length) {
+                swapped = Some(true);
             }
-        } else {
-            Vec::new()
-        };
-
-        let real_off = raw_off ^ key;
-        let real_len = raw_len ^ key;
-        if real_off <= file_len {
-            entries.push(RpaEntry {
-                name,
-                offset: real_off,
-                length: real_len,
-                prefix,
-            });
+        }
+        entries.push(RpaEntry {
+            name: name.to_owned(),
+            offset,
+            length,
+            prefix: prefix.to_vec(),
+        });
+    }
+    if swapped == Some(true) {
+        for entry in &mut entries {
+            std::mem::swap(&mut entry.offset, &mut entry.length);
         }
     }
-
+    entries.retain(|e| e.offset <= file_len);
     Ok(entries)
 }
 
@@ -498,489 +492,89 @@ pub fn read_rpa_entry_bytes<R: Read + Seek>(
 }
 
 // ---------------------------------------------------------------------------
-// Minimal Pure-Rust Python Pickle VM (Protocols 0..=5) for RPA Archive Indexes
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-enum PickleVal {
-    Mark,
-    None,
-    Bool,
-    Int(i64),
-    Str(String),
-    Bytes(Vec<u8>),
-    List(Vec<PickleVal>),
-    Tuple(Vec<PickleVal>),
-    Dict(Vec<(PickleVal, PickleVal)>),
-}
-
-impl PickleVal {
-    fn as_u64(&self) -> Option<u64> {
-        match *self {
-            PickleVal::Int(n) if n >= 0 => Some(n as u64),
-            _ => None,
-        }
-    }
-}
-
-fn parse_pickle(data: &[u8]) -> Result<PickleVal, ScanError> {
-    let mut pos = 0usize;
-    let mut stack: Vec<PickleVal> = Vec::with_capacity(64);
-    let mut memo: HashMap<u32, PickleVal> = HashMap::new();
-    let mut next_memo_id = 0u32;
-
-    while pos < data.len() {
-        let op = data[pos];
-        pos += 1;
-        match op {
-            0x80 => {
-                // PROTO u8
-                if pos >= data.len() {
-                    break;
-                }
-                pos += 1;
-            }
-            0x95 => {
-                // FRAME u64
-                if pos + 8 > data.len() {
-                    break;
-                }
-                pos += 8;
-            }
-            b'.' => {
-                // STOP
-                return stack
-                    .pop()
-                    .ok_or_else(|| ScanError::Parse("empty pickle stack at STOP".into()));
-            }
-            b'(' => stack.push(PickleVal::Mark),
-            b'}' => stack.push(PickleVal::Dict(Vec::new())),
-            b']' => stack.push(PickleVal::List(Vec::new())),
-            b')' => stack.push(PickleVal::Tuple(Vec::new())),
-            b'N' => stack.push(PickleVal::None),
-            0x88 | 0x89 => stack.push(PickleVal::Bool),
-            b'0' => {
-                stack.pop();
-            }
-            b'1' => {
-                let _ = pop_to_mark(&mut stack);
-            }
-            b'2' => {
-                if let Some(top) = stack.last().cloned() {
-                    stack.push(top);
-                }
-            }
-            b'd' => {
-                // DICT
-                let items = pop_to_mark(&mut stack);
-                let mut pairs = Vec::with_capacity(items.len() / 2);
-                let mut it = items.into_iter();
-                while let (Some(k), Some(v)) = (it.next(), it.next()) {
-                    pairs.push((k, v));
-                }
-                stack.push(PickleVal::Dict(pairs));
-            }
-            b'l' => {
-                // LIST
-                let items = pop_to_mark(&mut stack);
-                stack.push(PickleVal::List(items));
-            }
-            b't' => {
-                // TUPLE
-                let items = pop_to_mark(&mut stack);
-                stack.push(PickleVal::Tuple(items));
-            }
-            0x85 => {
-                // TUPLE1
-                let a = stack.pop().ok_or_else(|| ScanError::Parse("pickle underflow".into()))?;
-                stack.push(PickleVal::Tuple(vec![a]));
-            }
-            0x86 => {
-                // TUPLE2
-                let b = stack.pop().ok_or_else(|| ScanError::Parse("pickle underflow".into()))?;
-                let a = stack.pop().ok_or_else(|| ScanError::Parse("pickle underflow".into()))?;
-                stack.push(PickleVal::Tuple(vec![a, b]));
-            }
-            0x87 => {
-                // TUPLE3
-                let c = stack.pop().ok_or_else(|| ScanError::Parse("pickle underflow".into()))?;
-                let b = stack.pop().ok_or_else(|| ScanError::Parse("pickle underflow".into()))?;
-                let a = stack.pop().ok_or_else(|| ScanError::Parse("pickle underflow".into()))?;
-                stack.push(PickleVal::Tuple(vec![a, b, c]));
-            }
-            b'a' => {
-                // APPEND
-                let val = stack.pop().ok_or_else(|| ScanError::Parse("pickle underflow".into()))?;
-                if let Some(PickleVal::List(list)) = stack.last_mut() {
-                    list.push(val);
-                }
-            }
-            b'e' => {
-                // APPENDS
-                let items = pop_to_mark(&mut stack);
-                if let Some(PickleVal::List(list)) = stack.last_mut() {
-                    list.extend(items);
-                }
-            }
-            b's' => {
-                // SETITEM
-                let val = stack.pop().ok_or_else(|| ScanError::Parse("pickle underflow".into()))?;
-                let key = stack.pop().ok_or_else(|| ScanError::Parse("pickle underflow".into()))?;
-                if let Some(PickleVal::Dict(pairs)) = stack.last_mut() {
-                    pairs.push((key, val));
-                }
-            }
-            b'u' => {
-                // SETITEMS
-                let items = pop_to_mark(&mut stack);
-                if let Some(PickleVal::Dict(pairs)) = stack.last_mut() {
-                    let mut it = items.into_iter();
-                    while let (Some(k), Some(v)) = (it.next(), it.next()) {
-                        pairs.push((k, v));
-                    }
-                }
-            }
-            b'K' => {
-                // BININT1
-                if pos >= data.len() {
-                    break;
-                }
-                stack.push(PickleVal::Int(data[pos] as i64));
-                pos += 1;
-            }
-            b'M' => {
-                // BININT2
-                if pos + 2 > data.len() {
-                    break;
-                }
-                let n = u16::from_le_bytes([data[pos], data[pos + 1]]) as i64;
-                pos += 2;
-                stack.push(PickleVal::Int(n));
-            }
-            b'J' => {
-                // BININT (i32 LE)
-                if pos + 4 > data.len() {
-                    break;
-                }
-                let n = i32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as i64;
-                pos += 4;
-                stack.push(PickleVal::Int(n));
-            }
-            b'I' | b'L' => {
-                // INT / LONG (ASCII decimal line)
-                let line = read_pickle_line(data, &mut pos);
-                let s = line.trim().trim_end_matches('L');
-                let n = s.parse::<i64>().unwrap_or(0);
-                stack.push(PickleVal::Int(n));
-            }
-            0x8A => {
-                // LONG1
-                if pos >= data.len() {
-                    break;
-                }
-                let nbytes = data[pos] as usize;
-                pos += 1;
-                if pos + nbytes > data.len() {
-                    break;
-                }
-                let val = decode_signed_le_int(&data[pos..pos + nbytes]);
-                pos += nbytes;
-                stack.push(PickleVal::Int(val));
-            }
-            0x8B => {
-                // LONG4
-                if pos + 4 > data.len() {
-                    break;
-                }
-                let nbytes = i32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()).max(0) as usize;
-                pos += 4;
-                if pos + nbytes > data.len() {
-                    break;
-                }
-                let val = decode_signed_le_int(&data[pos..pos + nbytes]);
-                pos += nbytes;
-                stack.push(PickleVal::Int(val));
-            }
-            b'S' => {
-                // STRING (quoted ASCII line)
-                let line = read_pickle_line(data, &mut pos);
-                let s = line.trim();
-                let unquoted = if s.len() >= 2
-                    && ((s.starts_with('\'') && s.ends_with('\''))
-                        || (s.starts_with('"') && s.ends_with('"')))
-                {
-                    &s[1..s.len() - 1]
-                } else {
-                    s
-                };
-                stack.push(PickleVal::Str(unquoted.to_owned()));
-            }
-            b'V' => {
-                // UNICODE (raw-unicode-escape line)
-                let line = read_pickle_line(data, &mut pos);
-                stack.push(PickleVal::Str(line.trim_end_matches('\r').to_owned()));
-            }
-            b'U' => {
-                // SHORT_BINSTRING (u8 len)
-                if pos >= data.len() {
-                    break;
-                }
-                let n = data[pos] as usize;
-                pos += 1;
-                if pos + n > data.len() {
-                    break;
-                }
-                stack.push(PickleVal::Bytes(data[pos..pos + n].to_vec()));
-                pos += n;
-            }
-            b'T' => {
-                // BINSTRING (i32 len)
-                if pos + 4 > data.len() {
-                    break;
-                }
-                let n = i32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()).max(0) as usize;
-                pos += 4;
-                if pos + n > data.len() {
-                    break;
-                }
-                stack.push(PickleVal::Bytes(data[pos..pos + n].to_vec()));
-                pos += n;
-            }
-            0x8C => {
-                // SHORT_BINUNICODE (u8 len)
-                if pos >= data.len() {
-                    break;
-                }
-                let n = data[pos] as usize;
-                pos += 1;
-                if pos + n > data.len() {
-                    break;
-                }
-                let s = String::from_utf8_lossy(&data[pos..pos + n]).into_owned();
-                pos += n;
-                stack.push(PickleVal::Str(s));
-            }
-            b'X' => {
-                // BINUNICODE (u32 len)
-                if pos + 4 > data.len() {
-                    break;
-                }
-                let n = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-                pos += 4;
-                if pos + n > data.len() {
-                    break;
-                }
-                let s = String::from_utf8_lossy(&data[pos..pos + n]).into_owned();
-                pos += n;
-                stack.push(PickleVal::Str(s));
-            }
-            0x8D => {
-                // BINUNICODE8 (u64 len)
-                if pos + 8 > data.len() {
-                    break;
-                }
-                let n = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap()) as usize;
-                pos += 8;
-                if pos + n > data.len() {
-                    break;
-                }
-                let s = String::from_utf8_lossy(&data[pos..pos + n]).into_owned();
-                pos += n;
-                stack.push(PickleVal::Str(s));
-            }
-            b'C' => {
-                // SHORT_BINBYTES (u8 len)
-                if pos >= data.len() {
-                    break;
-                }
-                let n = data[pos] as usize;
-                pos += 1;
-                if pos + n > data.len() {
-                    break;
-                }
-                stack.push(PickleVal::Bytes(data[pos..pos + n].to_vec()));
-                pos += n;
-            }
-            b'B' => {
-                // BINBYTES (u32 len)
-                if pos + 4 > data.len() {
-                    break;
-                }
-                let n = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-                pos += 4;
-                if pos + n > data.len() {
-                    break;
-                }
-                stack.push(PickleVal::Bytes(data[pos..pos + n].to_vec()));
-                pos += n;
-            }
-            0x8E | 0x96 => {
-                // BINBYTES8 / BYTEARRAY8 (u64 len)
-                if pos + 8 > data.len() {
-                    break;
-                }
-                let n = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap()) as usize;
-                pos += 8;
-                if pos + n > data.len() {
-                    break;
-                }
-                stack.push(PickleVal::Bytes(data[pos..pos + n].to_vec()));
-                pos += n;
-            }
-            b'p' => {
-                // PUT (ASCII id)
-                let line = read_pickle_line(data, &mut pos);
-                if let (Ok(id), Some(top)) = (line.trim().parse::<u32>(), stack.last().cloned()) {
-                    memo.insert(id, top);
-                }
-            }
-            b'q' => {
-                // BINPUT (u8 id)
-                if pos >= data.len() {
-                    break;
-                }
-                let id = data[pos] as u32;
-                pos += 1;
-                if let Some(top) = stack.last().cloned() {
-                    memo.insert(id, top);
-                }
-            }
-            b'r' => {
-                // LONG_BINPUT (u32 id)
-                if pos + 4 > data.len() {
-                    break;
-                }
-                let id = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
-                pos += 4;
-                if let Some(top) = stack.last().cloned() {
-                    memo.insert(id, top);
-                }
-            }
-            0x94 => {
-                // MEMOIZE
-                if let Some(top) = stack.last().cloned() {
-                    memo.insert(next_memo_id, top);
-                    next_memo_id += 1;
-                }
-            }
-            b'g' => {
-                // GET
-                let line = read_pickle_line(data, &mut pos);
-                if let Ok(id) = line.trim().parse::<u32>() {
-                    if let Some(v) = memo.get(&id).cloned() {
-                        stack.push(v);
-                    }
-                }
-            }
-            b'h' => {
-                // BINGET
-                if pos >= data.len() {
-                    break;
-                }
-                let id = data[pos] as u32;
-                pos += 1;
-                if let Some(v) = memo.get(&id).cloned() {
-                    stack.push(v);
-                }
-            }
-            b'j' => {
-                // LONG_BINGET
-                if pos + 4 > data.len() {
-                    break;
-                }
-                let id = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
-                pos += 4;
-                if let Some(v) = memo.get(&id).cloned() {
-                    stack.push(v);
-                }
-            }
-            other => {
-                return Err(ScanError::Parse(format!(
-                    "unsupported pickle opcode 0x{other:02X} at offset {}",
-                    pos - 1
-                )));
-            }
-        }
-    }
-
-    stack
-        .pop()
-        .ok_or_else(|| ScanError::Parse("unexpected EOF in RPA pickle".into()))
-}
-
-fn pop_to_mark(stack: &mut Vec<PickleVal>) -> Vec<PickleVal> {
-    let mut out = Vec::new();
-    while let Some(v) = stack.pop() {
-        if matches!(v, PickleVal::Mark) {
-            break;
-        }
-        out.push(v);
-    }
-    out.reverse();
-    out
-}
-
-fn read_pickle_line(data: &[u8], pos: &mut usize) -> String {
-    let start = *pos;
-    let end = memchr::memchr(b'\n', &data[start..])
-        .map(|k| start + k)
-        .unwrap_or(data.len());
-    *pos = (end + 1).min(data.len());
-    String::from_utf8_lossy(&data[start..end]).into_owned()
-}
-
-fn decode_signed_le_int(bytes: &[u8]) -> i64 {
-    if bytes.is_empty() {
-        return 0;
-    }
-    let negative = (bytes[bytes.len() - 1] & 0x80) != 0;
-    let mut val: u64 = if negative { u64::MAX } else { 0 };
-    for (i, &b) in bytes.iter().take(8).enumerate() {
-        val &= !(0xFFu64 << (i * 8));
-        val |= (b as u64) << (i * 8);
-    }
-    val as i64
-}
-
-// ---------------------------------------------------------------------------
 // Ren'Py `.rpy` Dialogue & Narration Extractor
 // ---------------------------------------------------------------------------
 
 /// Parse a Ren'Py `.rpy` script, extracting dialogue and narration strings cleanly while skipping
-/// Python blocks, `screen`/`style`/`transform`/`init`/`define`/`image`/`label` blocks and commands.
+/// Python blocks, `screen`/`style`/`transform`/`init`/`define`/`image` blocks and commands.
 pub fn parse_rpy_script(text: &str, counter: &mut TextCounter) {
-    let mut skip_block_indent: Option<usize> = None;
+    parse_source(text, "", |lang, event| {
+        if let ScriptText::Line(raw, _) = event {
+            if lang.is_empty() {
+                counter.push_line(&clean_renpy_text(raw));
+            }
+        }
+    });
+}
 
+fn parse_source(text: &str, default_lang: &str, mut emit: impl FnMut(&str, ScriptText<'_>)) {
+    let mut skip_block_indent = None;
+    let mut translation = None;
+    let mut old = None;
+    let mut menu = None;
     for raw_line in text.lines() {
         let indent = leading_indent(raw_line);
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-
-        // Exit skipped indentation block once we dedent back to or past its header indent
-        if let Some(skip_ind) = skip_block_indent {
-            if indent > skip_ind {
-                continue;
-            }
-            skip_block_indent = None;
+        if skip_block_indent.is_some_and(|i| indent > i) {
+            continue;
         }
-
-        // Detect non-dialogue block headers
+        skip_block_indent = None;
+        if menu.is_some_and(|i| indent <= i) {
+            menu = None;
+        }
+        if translation.is_some_and(|(i, _, _)| indent <= i) {
+            translation = None;
+            old = None;
+        }
+        if let Some(header) = trimmed
+            .strip_prefix("translate ")
+            .and_then(|s| s.strip_suffix(':'))
+        {
+            let mut words = header.split_whitespace();
+            if let Some(name) = words.next() {
+                if !header.ends_with(" python") && !header.contains(" style ") {
+                    translation = Some((
+                        indent,
+                        if name == "None" { default_lang } else { name },
+                        words.next() == Some("strings"),
+                    ));
+                    continue;
+                }
+            }
+        }
         if starts_non_dialogue_block(trimmed) {
             skip_block_indent = Some(indent);
             continue;
         }
-
-        // Skip single-line Python statements (`$ ...`) and block headers ending in `:`
-        if trimmed.starts_with('$') || trimmed.ends_with(':') {
+        let (_, lang, strings) = translation.unwrap_or((0, default_lang, false));
+        if strings {
+            if let Some(s) = trimmed.strip_prefix("old ") {
+                old = parse_py_quoted_string(s.trim_start(), 0).map(|(s, _)| s);
+            } else if let Some(s) = trimmed.strip_prefix("new ") {
+                if let (Some(old), Some((new, _))) =
+                    (old.take(), parse_py_quoted_string(s.trim_start(), 0))
+                {
+                    emit(lang, ScriptText::Translation(&old, &new));
+                }
+            }
             continue;
         }
-
-        if let Some(raw_dialogue) = extract_renpy_dialogue_string(trimmed) {
-            let cleaned = clean_renpy_text(&raw_dialogue);
-            if !cleaned.is_empty() {
-                counter.push_line(&cleaned);
+        if trimmed.ends_with(':') {
+            if trimmed == "menu:" || trimmed.starts_with("menu ") {
+                menu = Some(indent);
+            } else if menu.is_some() {
+                if let Some((caption, _)) = parse_py_quoted_string(trimmed, 0) {
+                    emit(lang, ScriptText::Line(&caption, true));
+                }
+            }
+            continue;
+        }
+        if !trimmed.starts_with('$') {
+            if let Some(raw) = extract_renpy_dialogue_string(trimmed) {
+                emit(lang, ScriptText::Line(&raw, false));
             }
         }
     }
@@ -1051,7 +645,10 @@ fn extract_renpy_dialogue_string(trimmed: &str) -> Option<String> {
         return None;
     }
     let first_lower = first_word.to_ascii_lowercase();
-    if RENPY_NON_SPEAKER_KEYWORDS.binary_search(&first_lower.as_str()).is_ok() {
+    if RENPY_NON_SPEAKER_KEYWORDS
+        .binary_search(&first_lower.as_str())
+        .is_ok()
+    {
         return None;
     }
 
@@ -1069,7 +666,10 @@ fn extract_renpy_dialogue_string(trimmed: &str) -> Option<String> {
             return Some(s);
         }
         // Reject assignments, function calls, operators before the dialogue string
-        if matches!(ch, '=' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | '.' | ':') {
+        if matches!(
+            ch,
+            '=' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | '.' | ':'
+        ) {
             return None;
         }
         // Valid speaker or image attribute token (ASCII or Unicode alnum / `_` / `-` / `@`)
@@ -1174,9 +774,9 @@ pub fn clean_renpy_text(s: &str) -> String {
             if let Some(rel_close) = chars[i + 1..].iter().position(|&c| c == ']') {
                 let inner: String = chars[i + 1..i + 1 + rel_close].iter().collect();
                 if !inner.is_empty()
-                    && inner
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'!' | b':'))
+                    && inner.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'!' | b':')
+                    })
                 {
                     i += rel_close + 2;
                     continue;

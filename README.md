@@ -9,6 +9,12 @@ Read-only, in-memory visual novel script scanner and character counter written i
 - **Script & Language Metrics:** Counts total characters, characters excluding punctuation, unique characters, Japanese/Chinese script breakdown, line counts, and evenly-spaced dialogue samples, plus runtime CN hook patch detection (`has_runtime_cn_patch`).
 - **Stable JSON Contract:** Versioned JSON output (`schema_version: 1`) designed for standalone CLI use and desktop host integration.
 
+## Ren'Py scripts
+
+The scanner reads loose and archived `.rpy` and `.rpyc` files. For each script path, plaintext takes precedence. Compiled scripts can use legacy zlib or RPC2. The scanner reads the first usable AST slot and interprets pickle data in Rust without running Python or game code.
+
+Dialogue and menu captions count once in the base language. When only translations contain dialogue, the translation with the most counted lines supplies the primary totals and samples. The JSON notes list separate counts for each language. The JP and CN fields each represent one script variant, with the primary language taking precedence and `zh_cn` before `zh_tw`. String tables contribute translated choices only when the original menu references them.
+
 ## CLI Usage
 
 ```bash
