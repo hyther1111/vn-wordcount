@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-18",
+  "games": {
+    "v1280": {
+      "title": "AS〜エンジェリックセレナーデ",
+      "engine": "Kogado Studio (HyPack / .iso)",
+      "default_language": "zh-Hans",
+      "languages": {
+        "zh-Hans": {
+          "total_chars": 313374,
+          "chars_no_punct": 232318,
+          "unique_chars": 224431,
+          "lines": 18350,
+          "unique_lines": 17042
+        }
+      },
+      "note": "Verified reference count (Kogado HyPack scripts inside .iso disc image)"
+    },
+    "v5502": {
+      "title": "AQUA",
+      "engine": "Kirikiri / KAG (Encrypted XP3 / SQLite .sdb)",
+      "default_language": "ja",
+      "languages": {
+        "ja": {
+          "total_chars": 721115,
+          "chars_no_punct": 585657,
+          "unique_chars": 573700,
+          "lines": 32009,
+          "unique_lines": 30587
+        },
+        "zh-Hans": {
+          "total_chars": 557459,
+          "chars_no_punct": 428342,
+          "unique_chars": 423219,
+          "lines": 32007,
+          "unique_lines": 31173
+        }
+      },
+      "note": "Verified reference count (encrypted archive; main story scenedata.sdb)"
+    },
+    "v16044": {
+      "title": "サノバウィッチ",
+      "engine": "Kirikiri / KAG (Encrypted XP3 / PSB v2)",
+      "default_language": "ja",
+      "languages": {
+        "ja": {
+          "total_chars": 1421845,
+          "chars_no_punct": 1174284,
+          "unique_chars": 1165361,
+          "lines": 53197,
+          "unique_lines": 51885
+        }
+      },
+      "note": "Verified reference count (encrypted archive; merged base and official patch PSB scripts)"
+    },
+    "v29066": {
+      "title": "D.C.4 Sweet Harmony ～ダ・カーポ4～ スイートハーモニー",
+      "engine": "Kirikiri / KAG (KirikiriZ Encrypted XP3 / PSB v3)",
+      "default_language": "ja",
+      "languages": {
+        "ja": {
+          "total_chars": 856173,
+          "chars_no_punct": 718427,
+          "unique_chars": 667549,
+          "lines": 32020,
+          "unique_lines": 30326
+        },
+        "zh-Hans": {
+          "total_chars": 647533,
+          "chars_no_punct": 508980,
+          "unique_chars": 473063,
+          "lines": 32042,
+          "unique_lines": 30378
+        },
+        "zh-Hant": {
+          "total_chars": 647533,
+          "chars_no_punct": 508980,
+          "unique_chars": 473063,
+          "lines": 32042,
+          "unique_lines": 30378
+        }
+      },
+      "note": "Verified reference count (encrypted archive)"
+    },
+    "v36687": {
+      "title": "D.C.5 Plus Happiness ～ダ・カーポ5～ プラスハピネス",
+      "engine": "Kirikiri / KAG (Hxv4)",
+      "default_language": "ja",
+      "languages": {
+        "ja": {
+          "total_chars": 1142574,
+          "chars_no_punct": 958287,
+          "unique_chars": 952744,
+          "lines": 46934,
+          "unique_lines": 45897
+        }
+      },
+      "note": "Verified reference count (encrypted Hxv4 archive)"
+    },
+    "v59728": {
+      "title": "偽りのアリス -Retold Tale-",
+      "engine": "Unity (IL2CPP Encrypted Database.pck.bytes)",
+      "default_language": "ja",
+      "languages": {
+        "ja": {
+          "total_chars": 484577,
+          "chars_no_punct": 419809,
+          "unique_chars": 368245,
+          "lines": 19779,
+          "unique_lines": 17297
+        },
+        "zh-Hans": {
+          "total_chars": 389690,
+          "chars_no_punct": 325672,
+          "unique_chars": 285169,
+          "lines": 20024,
+          "unique_lines": 17617
+        },
+        "zh-Hant": {
+          "total_chars": 389756,
+          "chars_no_punct": 325677,
+          "unique_chars": 285174,
+          "lines": 20032,
+          "unique_lines": 17621
+        },
+        "en": {
+          "total_chars": 985807,
+          "chars_no_punct": 913287,
+          "unique_chars": 797921,
+          "lines": 19177,
+          "unique_lines": 16520
+        }
+      },
+      "note": "Verified reference count (encrypted Unity IL2CPP scenario tables)"
+    }
+  }
+}

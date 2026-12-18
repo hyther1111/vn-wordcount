@@ -1810,6 +1810,18 @@ fn extract_psb_tree_multilang(
                         continue;
                     };
                     let Some(slots) = view.read_list(slots_off) else {
+                        // M2 PSB v2 layout: `[speaker_internal, speaker_disp_or_null, dialogue_str, voice_list?]`
+                        if let Some(raw_text) = tx_items
+                            .get(2)
+                            .and_then(|&p| view.read_str(p))
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            let cleaned = clean_psb_text(raw_text);
+                            if !cleaned.is_empty() {
+                                let bucket = resolve_psb_slot_lang(&root_langs, 0, 1, path_lang);
+                                langs.push_line(&bucket, &cleaned);
+                            }
+                        }
                         continue;
                     };
                     let total_slots = slots.len();
@@ -1911,6 +1923,17 @@ fn extract_psb_tree_primary_only(psb: &[u8], counter: &mut TextCounter) -> Optio
                         continue;
                     };
                     let Some(slots) = view.read_list(slots_off) else {
+                        // M2 PSB v2 layout: `[speaker_internal, speaker_disp_or_null, dialogue_str, voice_list?]`
+                        if let Some(raw_text) = tx_items
+                            .get(2)
+                            .and_then(|&p| view.read_str(p))
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            let cleaned = clean_psb_text(raw_text);
+                            if !cleaned.is_empty() {
+                                counter.push_line(&cleaned);
+                            }
+                        }
                         continue;
                     };
                     let Some(&slot0) = slots.first() else {

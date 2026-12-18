@@ -5,8 +5,10 @@
 
 pub mod count;
 pub mod engines;
+pub mod known_db;
 pub mod vfs;
 
+pub use known_db::{normalize_vndb_id, KnownGameEntry, KnownLanguageCount, KnownWordcountsDb};
 pub use vfs::{vfs_scan_game_dir, VfsScanOptions};
 
 use count::DetectedLanguage;
@@ -88,16 +90,47 @@ impl std::fmt::Display for ScanStatus {
     }
 }
 
+/// Provenance of a [`ScanResult`]: computed directly from local game scripts (`local_scan`)
+/// or loaded from the verified reference database (`known_db`) when local scripts are encrypted
+/// or unsupported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanSource {
+    #[default]
+    LocalScan,
+    KnownDb,
+}
+
+impl std::fmt::Display for ScanSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ScanSource::LocalScan => write!(f, "local_scan"),
+            ScanSource::KnownDb => write!(f, "known_db"),
+        }
+    }
+}
+
 /// Options controlling scanning behavior.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanOptions {
     /// Number of evenly-spaced cleaned dialogue sample lines to include for human QA.
     pub sample_count: usize,
+    /// Optional VNDB ID (e.g. `"v16044"` or `"16044"`) for `known_wordcounts.json` fallback
+    /// when local scanning returns encrypted/unsupported/zero dialogue.
+    #[serde(default)]
+    pub vndb_id: Option<String>,
+    /// Optional path to an external `known_wordcounts.json` file overriding the built-in DB.
+    #[serde(default)]
+    pub known_db: Option<PathBuf>,
 }
 
 impl Default for ScanOptions {
     fn default() -> Self {
-        Self { sample_count: 10 }
+        Self {
+            sample_count: 10,
+            vndb_id: None,
+            known_db: None,
+        }
     }
 }
 
@@ -112,6 +145,8 @@ pub struct ScanResult {
     pub engine_id: String,
     pub engine_name: String,
     pub status: ScanStatus,
+    #[serde(default)]
+    pub source: ScanSource,
     pub detected_language: DetectedLanguage,
     #[serde(default)]
     pub has_runtime_cn_patch: bool,
@@ -144,6 +179,7 @@ impl ScanResult {
             engine_id: engine_id.to_owned(),
             engine_name: engine_name.to_owned(),
             status,
+            source: ScanSource::LocalScan,
             detected_language: DetectedLanguage::Unknown,
             has_runtime_cn_patch: false,
             files_scanned: 0,
@@ -188,6 +224,7 @@ impl ScanResult {
             engine_id: engine_id.to_owned(),
             engine_name: engine_name.to_owned(),
             status,
+            source: ScanSource::LocalScan,
             detected_language: counter.detected_language(),
             has_runtime_cn_patch: false,
             files_scanned,
@@ -283,6 +320,11 @@ pub fn scan_game_dir_with_options(
                 .push(format!("Resolved nested game folder: {sub}"));
         }
     }
+    known_db::apply_known_db_fallback(
+        &mut res,
+        opts.vndb_id.as_deref(),
+        opts.known_db.as_deref(),
+    )?;
     apply_runtime_cn_patch_flag(&mut res, input_path, &resolved);
     res.elapsed_ms = start.elapsed().as_millis() as u64;
     Ok(res)

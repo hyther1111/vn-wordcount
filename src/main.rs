@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use vn_wordcount::{
     batch_scan_path, inspect_game_dir, scan_game_dir_with_options, tool_info, vfs_scan_game_dir,
-    ScanOptions, ScanStatus, VfsScanOptions,
+    ScanOptions, ScanSource, ScanStatus, VfsScanOptions,
 };
 
 #[derive(Parser)]
@@ -34,6 +34,12 @@ enum Commands {
         /// Number of evenly-spaced dialogue sample lines to print
         #[arg(long, default_value_t = 15)]
         sample: usize,
+        /// Optional VNDB ID (e.g. v16044 or 16044) for known_wordcounts.json fallback
+        #[arg(long)]
+        vndb_id: Option<String>,
+        /// Optional path to an external known_wordcounts.json database override
+        #[arg(long)]
+        known_db: Option<PathBuf>,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -82,6 +88,12 @@ enum Commands {
         /// Optional Locale Emulator profile (`none`, `jp`, `chs`, `cht`, or `auto`)
         #[arg(long, default_value = "auto")]
         locale: String,
+        /// Optional VNDB ID (e.g. v16044 or 16044) for known_wordcounts.json fallback
+        #[arg(long)]
+        vndb_id: Option<String>,
+        /// Optional path to an external known_wordcounts.json database override
+        #[arg(long)]
+        known_db: Option<PathBuf>,
     },
 }
 
@@ -93,8 +105,10 @@ fn main() {
         Commands::Scan {
             game_dir,
             sample,
+            vndb_id,
+            known_db,
             json,
-        } => run_scan(game_dir, sample, json),
+        } => run_scan(game_dir, sample, vndb_id, known_db, json),
         Commands::Batch { path, sample, json } => run_batch(path, sample, json),
         Commands::Inspect { game_dir, json } => run_inspect(game_dir, json),
         Commands::VfsScan {
@@ -106,8 +120,10 @@ fn main() {
             exe,
             probe_dll,
             locale,
+            vndb_id,
+            known_db,
         } => run_vfs_scan(
-            game_dir, pid, timeout_ms, sample, json, exe, probe_dll, locale,
+            game_dir, pid, timeout_ms, sample, json, exe, probe_dll, locale, vndb_id, known_db,
         ),
     };
 
@@ -134,9 +150,17 @@ fn run_info(json: bool) -> i32 {
     0
 }
 
-fn run_scan(game_dir: PathBuf, sample: usize, json: bool) -> i32 {
+fn run_scan(
+    game_dir: PathBuf,
+    sample: usize,
+    vndb_id: Option<String>,
+    known_db: Option<PathBuf>,
+    json: bool,
+) -> i32 {
     let opts = ScanOptions {
         sample_count: sample,
+        vndb_id,
+        known_db,
     };
     match scan_game_dir_with_options(&game_dir, &opts) {
         Ok(res) => {
@@ -160,6 +184,8 @@ fn run_vfs_scan(
     exe: Option<PathBuf>,
     probe_dll: Option<PathBuf>,
     locale: String,
+    vndb_id: Option<String>,
+    known_db: Option<PathBuf>,
 ) -> i32 {
     let opts = VfsScanOptions {
         pid,
@@ -168,6 +194,8 @@ fn run_vfs_scan(
         exe_override: exe,
         probe_dll_override: probe_dll,
         locale: vn_wordcount::vfs::VfsLocale::parse(&locale),
+        vndb_id,
+        known_db,
     };
     match vfs_scan_game_dir(&game_dir, &opts) {
         Ok(res) => {
@@ -191,6 +219,9 @@ fn print_scan_result(res: &vn_wordcount::ScanResult, json: bool) {
         println!("Game Dir         : {}", res.game_dir);
         println!("Engine           : {} ({})", res.engine_name, res.engine_id);
         println!("Status           : {}", res.status);
+        if res.source != ScanSource::LocalScan {
+            println!("Source           : {}", res.source);
+        }
         println!("Language         : {}", res.detected_language);
         if res.has_runtime_cn_patch {
             println!("Runtime CN Patch : true");
@@ -236,6 +267,7 @@ fn print_scan_result(res: &vn_wordcount::ScanResult, json: bool) {
 fn run_batch(path: PathBuf, sample: usize, json: bool) -> i32 {
     let opts = ScanOptions {
         sample_count: sample,
+        ..ScanOptions::default()
     };
     match batch_scan_path(&path, &opts) {
         Ok(entries) => {

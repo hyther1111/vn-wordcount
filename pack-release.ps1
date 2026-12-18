@@ -31,8 +31,9 @@ try {
     $ExePath = Join-Path $RepoRoot "target\x86_64-pc-windows-msvc\release\vn-wordcount.exe"
     $ProbeX64Path = Join-Path $RepoRoot "target\x86_64-pc-windows-msvc\release\krkr_vfs_probe.dll"
     $ProbeX86Path = Join-Path $RepoRoot "target\i686-pc-windows-msvc\release\krkr_vfs_probe.dll"
+    $KnownDbPath = Join-Path $RepoRoot "data\known_wordcounts.json"
 
-    foreach ($p in @($ExePath, $ProbeX64Path, $ProbeX86Path)) {
+    foreach ($p in @($ExePath, $ProbeX64Path, $ProbeX86Path, $KnownDbPath)) {
         if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
             throw "Expected build artifact not found: $p"
         }
@@ -75,6 +76,7 @@ try {
         try {
             $Entries = @(
                 @{ Src = $ExePath; Entry = "vn-wordcount.exe" },
+                @{ Src = $KnownDbPath; Entry = "known_wordcounts.json" },
                 @{ Src = $ProbeX86Path; Entry = "probes/krkr_vfs_probe_x86.dll" },
                 @{ Src = $ProbeX64Path; Entry = "probes/krkr_vfs_probe_x64.dll" }
             )

@@ -352,7 +352,7 @@ fn test_bgi_arc_dsc_and_compiled_script() {
     std::fs::write(tmp.path().join("game.exe"), b"MZ").unwrap();
     std::fs::create_dir(tmp.path().join("packs")).unwrap();
     std::fs::write(tmp.path().join("packs/story.ARC"), &arc).unwrap();
-    let scan = || scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 1 }).unwrap();
+    let scan = || scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 1, ..Default::default() }).unwrap();
     assert_eq!(scan().samples, [dialogue]);
     std::fs::write(tmp.path().join("patch.arc"), &arc).unwrap();
     assert_eq!(scan().line_count, 1);
@@ -516,7 +516,7 @@ fn test_plaintext_chinese_patch_excludes_noise() {
     )
     .unwrap();
 
-    let res = scan_game_dir_with_options(dir, &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(dir, &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "plain_patch");
     assert_eq!(res.detected_language, DetectedLanguage::Chinese);
@@ -680,7 +680,7 @@ fn test_kirikiri_patch_overlay_dedup_by_basename() {
     let patch_xp3 = build_synthetic_xp3(&[("ch01.ks", patch_ks.as_bytes())]);
     std::fs::write(dir.join("patch.xp3"), patch_xp3).unwrap();
 
-    let res = scan_game_dir_with_options(dir, &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(dir, &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     // Only 1 script should be counted (patch.xp3 supersedes data.xp3's scenario/ch01.ks)
     assert_eq!(res.files_scanned, 1);
@@ -762,7 +762,7 @@ fn test_asar_ks_extraction_and_scan() {
     std::fs::create_dir_all(&res_dir).unwrap();
     std::fs::write(res_dir.join("app.asar"), &asar).unwrap();
 
-    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "electron_asar");
     assert_eq!(res.files_scanned, 1);
@@ -811,7 +811,7 @@ return
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("nscript.dat"), &encrypted).unwrap();
 
-    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "nscripter");
     assert_eq!(res.files_scanned, 1);
@@ -915,7 +915,7 @@ label start:
     )
     .unwrap();
 
-    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "renpy");
     assert_eq!(res.files_scanned, 1);
@@ -1021,7 +1021,7 @@ mod renpy_compiled {
     }
 
     fn scan(dir: &TempDir) -> vn_wordcount::ScanResult {
-        scan_game_dir_with_options(dir.path(), &ScanOptions { sample_count: 10 }).unwrap()
+        scan_game_dir_with_options(dir.path(), &ScanOptions { sample_count: 10, ..Default::default() }).unwrap()
     }
 
     #[test]
@@ -1532,7 +1532,7 @@ fn test_nwjs_appended_exe_zip_and_tpatch_overlay() {
     );
     std::fs::write(dir.join("demo_game.tpatch"), &tpatch_bytes).unwrap();
 
-    let res = scan_game_dir_with_options(dir, &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(dir, &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "tyrano_nwjs");
     assert_eq!(res.files_scanned, 1);
@@ -1599,7 +1599,7 @@ fn test_advhd_arc_v2_ws2_and_uif_char_map() {
     )
     .unwrap();
 
-    let res = scan_game_dir_with_options(dir, &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(dir, &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "advhd");
     assert_eq!(res.files_scanned, 1);
@@ -1665,7 +1665,7 @@ fn test_majiro_arc_v2_and_v3_encrypted_mjo() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("scenario.arc"), &arc).unwrap();
 
-    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "majiro");
     assert_eq!(res.files_scanned, 1);
@@ -1768,7 +1768,7 @@ fn test_escude_arc2_acp_lzw_and_escr1_script() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("script.bin"), &arc).unwrap();
 
-    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "escude");
     assert_eq!(res.files_scanned, 1);
@@ -1857,7 +1857,7 @@ fn test_silkys_arc_lzss_mes_and_cn_overlay() {
     std::fs::write(dir.join("Script_cn.arc"), build_silkys_arc("AP_SCENE_01.MES", &cn_mes))
         .unwrap();
 
-    let res = scan_game_dir_with_options(dir, &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(dir, &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "silkysplus");
     assert_eq!(res.files_scanned, 1);
@@ -1982,7 +1982,7 @@ fn test_yuris_ypf_and_ystb_known_plaintext_xor_recovery() {
     std::fs::create_dir(tmp.path().join("pac")).unwrap();
     std::fs::write(tmp.path().join("pac").join("data.ypf"), &ypf).unwrap();
 
-    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "yuris");
     assert_eq!(res.files_scanned, 1);
@@ -2067,7 +2067,7 @@ fn test_circus_tcd3_lzss_and_tct_scanner() {
 
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("DATA2.TCD"), &tcd).unwrap();
-    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "circus");
     assert_eq!(res.files_scanned, 1);
@@ -2248,7 +2248,7 @@ fn test_unity_nrbf_and_unityfs_textasset_scanners() {
     std::fs::write(data_dir.join("globalgamemanagers"), b"unity").unwrap();
     std::fs::write(scen_dir.join("s001_00.bytes"), &nrbf).unwrap();
 
-    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "unity");
     assert_eq!(res.line_count, 2);
@@ -2372,7 +2372,7 @@ fn unity_avg_localized_text_assets() {
     let asset = unity_text_asset("scene", script);
     std::fs::write(data.join("resources.assets"), &asset).unwrap();
     std::fs::write(data.join("StreamingAssets/copy.bundle"), asset).unwrap();
-    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 3 }).unwrap();
+    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 3, ..Default::default() }).unwrap();
     assert_eq!(res.detected_language, DetectedLanguage::Mixed);
     assert_eq!((res.files_scanned, res.line_count), (1, 3));
     assert_eq!((res.total_chars_no_punct, res.jp_chars_no_punct), (9, 9));
@@ -2444,7 +2444,7 @@ fn test_nexas_softpal_pac_text_list_and_nexas_bin() {
 
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("data.pac"), &pac).unwrap();
-    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "nexas");
     assert_eq!(res.line_count, 2); // MS ゴシック and speaker 椿 filtered out!
@@ -2665,7 +2665,7 @@ fn test_siglus_static_pe_key_extraction_lzss_and_pack_priority() {
     std::fs::write(dir.join("Scene.pck"), build_pck(&[jp_ss], None)).unwrap();
     std::fs::write(dir.join("scene.chs"), build_pck(&[cn_ss], Some(&key16))).unwrap();
 
-    let res = scan_game_dir_with_options(dir, &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(dir, &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "siglus");
     assert_eq!(res.files_scanned, 1);
@@ -2875,7 +2875,7 @@ fn test_qlie_v31_pe_reskey_filepack_and_script_parser() {
     std::fs::write(dir.join("game_dl.exe"), &pe).unwrap();
     std::fs::write(gd.join("data6.pack"), &pack).unwrap();
 
-    let res = scan_game_dir_with_options(dir, &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(dir, &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "qlie");
     assert_eq!(res.files_scanned, 1);
@@ -2999,7 +2999,7 @@ fn test_eushully_age_alf_index_and_sys4450_ruby_reconstruction() {
     // Loose `SC0000.BIN` overrides `APPEND01.ALF::SC0000.BIN` without double-counting
     std::fs::write(dir.join("SC0000.BIN"), &sc_loose).unwrap();
 
-    let res = scan_game_dir_with_options(dir, &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(dir, &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "eushully");
     assert_eq!(res.files_scanned, 1);
@@ -3058,7 +3058,7 @@ fn test_mtale_lzs_blocks_and_bytecode_dialogue() {
     std::fs::write(tmp.path().join("mTale.exe"), b"MZ").unwrap();
     std::fs::write(pac_dir.join("TAK.BIN"), &tak).unwrap();
 
-    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "mtale");
     assert_eq!(res.files_scanned, 2);
@@ -3125,7 +3125,7 @@ fn test_alicesoft_ain_ai2_zlib_and_raw_vers() {
     // 3. Full directory scan test via TempDir
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("RanceTest.ain"), &ai2).unwrap();
-    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "alicesoft");
     assert_eq!(res.files_scanned, 1);
@@ -3190,7 +3190,7 @@ fn test_alicesoft_ain_ignores_unreferenced_duplicate_msg1_half() {
 
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("Patched.ain"), &raw_ain).unwrap();
-    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.line_count, 2);
     assert_eq!(res.unique_line_count, 2);
@@ -3282,7 +3282,7 @@ fn test_rpgmaker_mv_mz_events_and_no_nwjs_collision() {
     std::fs::write(data_dir.join("System.json"), r#"{"gameTitle":"RPG Test","locale":"ja_JP"}"#).unwrap();
     std::fs::write(data_dir.join("Map001.json"), map001).unwrap();
 
-    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "rpgmaker");
     assert_eq!(res.files_scanned, 1);
@@ -3355,7 +3355,7 @@ fn test_reallive_seen_txt_lz77_and_bytecode() {
 
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("SEEN.TXT"), &seen_txt).unwrap();
-    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "reallive");
     assert_eq!(res.files_scanned, 1);
@@ -3505,7 +3505,7 @@ $LJUMP,03
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("TEST.EXE"), &pe).unwrap();
     std::fs::write(tmp.path().join("TEST_T.WAR"), &war).unwrap();
-    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res.status, ScanStatus::Supported);
     assert_eq!(res.engine_id, "shiinario");
     assert_eq!(res.files_scanned, 1);
@@ -3573,7 +3573,7 @@ fn test_entis_noa_csx_and_srcxml_bilingual() {
     let tmp_noa = TempDir::new().unwrap();
     std::fs::write(tmp_noa.path().join("script.noa"), &noa).unwrap();
     let res_noa =
-        scan_game_dir_with_options(tmp_noa.path(), &ScanOptions { sample_count: 5 }).unwrap();
+        scan_game_dir_with_options(tmp_noa.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res_noa.status, ScanStatus::Supported);
     assert_eq!(res_noa.engine_id, "entis");
     assert_eq!(res_noa.files_scanned, 1);
@@ -3606,7 +3606,7 @@ fn test_entis_noa_csx_and_srcxml_bilingual() {
     let tmp_csx = TempDir::new().unwrap();
     std::fs::write(tmp_csx.path().join("script.csx"), &csx).unwrap();
     let res_csx =
-        scan_game_dir_with_options(tmp_csx.path(), &ScanOptions { sample_count: 5 }).unwrap();
+        scan_game_dir_with_options(tmp_csx.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res_csx.status, ScanStatus::Supported);
     assert_eq!(res_csx.engine_id, "entis");
     assert_eq!(res_csx.line_count, 2);
@@ -3745,7 +3745,7 @@ fn test_tool_info_schema_runtime_cn_patch_and_probe_resolution() {
 
     // Without patch indicator -> has_runtime_cn_patch == false
     let res_clean =
-        scan_game_dir_with_options(tmp_jp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+        scan_game_dir_with_options(tmp_jp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert_eq!(res_clean.schema_version, 1);
     assert_eq!(res_clean.tool_version, TOOL_VERSION);
     assert!(!res_clean.has_runtime_cn_patch);
@@ -3775,7 +3775,7 @@ fn test_tool_info_schema_runtime_cn_patch_and_probe_resolution() {
         .unwrap();
         std::fs::write(dir.path().join(indicator), b"stub").unwrap();
         let res =
-            scan_game_dir_with_options(dir.path(), &ScanOptions { sample_count: 5 }).unwrap();
+            scan_game_dir_with_options(dir.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
         assert!(
             res.has_runtime_cn_patch,
             "expected has_runtime_cn_patch=true for indicator {indicator}"
@@ -3791,7 +3791,7 @@ fn test_tool_info_schema_runtime_cn_patch_and_probe_resolution() {
     .unwrap();
     std::fs::write(tmp_cn.path().join("kDays.dll"), b"stub").unwrap();
     let res_cn =
-        scan_game_dir_with_options(tmp_cn.path(), &ScanOptions { sample_count: 5 }).unwrap();
+        scan_game_dir_with_options(tmp_cn.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
     assert!(!res_cn.has_runtime_cn_patch);
 
     // 3. Probe DLL search order relative to running exe_dir: `<exe_dir>\probes\` before `<exe_dir>\`
@@ -4006,7 +4006,7 @@ mod debonosu_tests {
         std::fs::write(cn_backup_dir.join("old.pak"), &game_pak).unwrap();
 
         let res =
-            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 10 }).unwrap();
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 10, ..Default::default() }).unwrap();
         assert_eq!(res.engine_id, "debonosu");
         assert_eq!(res.engine_name, "Debonosu Works");
         assert_eq!(res.status, ScanStatus::Supported);
@@ -4303,7 +4303,7 @@ mod kirikiri_multilang_tests {
         std::fs::write(tmp.path().join("patch.xp3"), &xp3).unwrap();
 
         let res =
-            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
         assert_eq!(res.engine_id, "kirikiri");
         assert_eq!(res.status, ScanStatus::Supported);
         assert_eq!(res.detected_language, DetectedLanguage::Mixed);
@@ -4348,7 +4348,7 @@ mod kirikiri_multilang_tests {
         std::fs::write(tmp.path().join("patch.xp3"), &patch_xp3).unwrap();
 
         let res =
-            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
         assert_eq!(res.engine_id, "kirikiri");
         assert_eq!(res.status, ScanStatus::Supported);
         assert_eq!(res.detected_language, DetectedLanguage::Mixed);
@@ -4435,7 +4435,7 @@ mod v013_engine_tests {
         std::fs::write(sa.join("Database.pck.bytes"), &pck).unwrap();
 
         let res =
-            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
         assert_eq!(res.engine_id, "unity");
         assert_eq!(res.status, ScanStatus::Supported);
         assert_eq!(res.detected_language, DetectedLanguage::Mixed);
@@ -4459,7 +4459,7 @@ mod v013_engine_tests {
         std::fs::write(sa_enc.join("Database.pck.bytes"), &enc_pck).unwrap();
 
         let res_enc =
-            scan_game_dir_with_options(tmp_enc.path(), &ScanOptions { sample_count: 5 }).unwrap();
+            scan_game_dir_with_options(tmp_enc.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
         assert_eq!(res_enc.engine_id, "unity");
         assert_eq!(res_enc.status, ScanStatus::EncryptedUnsupported);
         assert_eq!(res_enc.files_encrypted_skipped, 2);
@@ -4504,7 +4504,7 @@ jpn,chn,kor\r\n\
         std::fs::write(mcdat_dir.join("13.mcdat"), decrypt_mcdat(name_csv.as_bytes())).unwrap();
 
         let res =
-            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
         assert_eq!(res.engine_id, "lightvn");
         assert_eq!(res.status, ScanStatus::Supported);
         assert_eq!(res.detected_language, DetectedLanguage::Mixed);
@@ -4565,7 +4565,7 @@ jpn,chn,kor\r\n\
         std::fs::write(patch_backup_dir.join("main.sfn"), vec![0u8; 64 * 4]).unwrap();
 
         let res =
-            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
         assert_eq!(res.engine_id, "systemsoft");
         assert_eq!(res.status, ScanStatus::Supported);
         assert_eq!(res.detected_language, DetectedLanguage::Japanese);
@@ -4690,14 +4690,14 @@ jpn,chn,kor\r\n\
 
         // Scan by folder AND directly by ROM path
         let res_dir =
-            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
         assert_eq!(res_dir.engine_id, "nintendo3ds");
         assert_eq!(res_dir.status, ScanStatus::Supported);
         assert_eq!(res_dir.detected_language, DetectedLanguage::Japanese);
         assert_eq!(res_dir.line_count, 2);
 
         let res_file =
-            scan_game_dir_with_options(&rom_path, &ScanOptions { sample_count: 5 }).unwrap();
+            scan_game_dir_with_options(&rom_path, &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
         assert_eq!(res_file.engine_id, "nintendo3ds");
         assert_eq!(res_file.total_chars_no_punct, res_dir.total_chars_no_punct);
 
@@ -4706,7 +4706,7 @@ jpn,chn,kor\r\n\
         let enc_rom = build_synthetic_3ds_rom(false, &gz_bytes);
         std::fs::write(tmp_enc.path().join("encrypted.3ds"), &enc_rom).unwrap();
         let res_enc =
-            scan_game_dir_with_options(tmp_enc.path(), &ScanOptions { sample_count: 5 }).unwrap();
+            scan_game_dir_with_options(tmp_enc.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
         assert_eq!(res_enc.engine_id, "nintendo3ds");
         assert_eq!(res_enc.status, ScanStatus::EncryptedUnsupported);
     }
@@ -5183,7 +5183,7 @@ mod psvita_tests {
         .unwrap();
 
         let res =
-            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
         assert_eq!(res.engine_id, "psvita");
         assert_eq!(res.status, ScanStatus::Supported);
         assert_eq!(res.detected_language, DetectedLanguage::Japanese);
@@ -5261,7 +5261,7 @@ mod psvita_tests {
         std::fs::write(tmp.path().join("archive.psarc"), &psarc_bytes).unwrap();
 
         let res =
-            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
         assert_eq!(res.engine_id, "unity");
         assert_eq!(res.status, ScanStatus::Supported);
         assert_eq!(res.detected_language, DetectedLanguage::Chinese);
@@ -5459,7 +5459,7 @@ mod v015_patch_overlay_tests {
         std::fs::write(tmp.path().join("BGI_CHS.exe"), &evb_exe).unwrap();
 
         let res =
-            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
         assert_eq!(res.engine_id, "bgi");
         assert_eq!(res.status, ScanStatus::Supported);
         assert_eq!(res.detected_language, DetectedLanguage::Mixed);
@@ -5495,7 +5495,7 @@ mod v015_patch_overlay_tests {
         std::fs::write(tmp_fvp.path().join(".game.hcb"), &cn_hcb).unwrap();
 
         let res_fvp =
-            scan_game_dir_with_options(tmp_fvp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+            scan_game_dir_with_options(tmp_fvp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
         assert_eq!(res_fvp.engine_id, "fvp");
         assert_eq!(res_fvp.detected_language, DetectedLanguage::Mixed);
         assert!(res_fvp.cn_chars_no_punct > 0);
@@ -5531,7 +5531,7 @@ mod v015_patch_overlay_tests {
         .unwrap();
 
         let res_el =
-            scan_game_dir_with_options(tmp_el.path(), &ScanOptions { sample_count: 5 }).unwrap();
+            scan_game_dir_with_options(tmp_el.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
         assert_eq!(res_el.engine_id, "electron_asar");
         assert_eq!(res_el.detected_language, DetectedLanguage::Mixed);
         assert!(res_el.cn_chars_no_punct > 0);
@@ -5741,7 +5741,7 @@ mod v015_patch_overlay_tests {
         std::fs::write(ep2.join("scenario.arc"), arc2).unwrap();
 
         let res =
-            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
         assert_eq!(res.engine_id, "majiro");
         assert_eq!(res.status, ScanStatus::Supported);
         assert_eq!(res.line_count, 5); // 3 from richer shared.mjo + 1 from ep1/chapter01 + 1 from ep2/chapter01
@@ -5797,9 +5797,150 @@ mod v015_patch_overlay_tests {
         let tmp = TempDir::new().unwrap();
         std::fs::write(tmp.path().join("test.hcb"), hcb).unwrap();
         let res =
-            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5, ..Default::default() }).unwrap();
         assert_eq!(res.engine_id, "fvp");
         assert_eq!(res.detected_language, DetectedLanguage::Chinese);
         assert_eq!(res.line_count, 2); // Shift-JIS scene label skipped, both GBK dialogue lines counted!
+    }
+
+    #[test]
+    fn test_known_wordcounts_db_schema_and_normalization() {
+        use vn_wordcount::{normalize_vndb_id, KnownWordcountsDb};
+
+        assert_eq!(normalize_vndb_id("v16044").as_deref(), Some("v16044"));
+        assert_eq!(normalize_vndb_id("V16044").as_deref(), Some("v16044"));
+        assert_eq!(normalize_vndb_id("16044").as_deref(), Some("v16044"));
+        assert_eq!(normalize_vndb_id("  v0029066 ").as_deref(), Some("v29066"));
+        assert_eq!(normalize_vndb_id(""), None);
+        assert_eq!(normalize_vndb_id("v"), None);
+        assert_eq!(normalize_vndb_id("v0"), None);
+        assert_eq!(normalize_vndb_id("abc"), None);
+
+        let db = KnownWordcountsDb::embedded().expect("embedded known_wordcounts.json must parse");
+        assert_eq!(db.schema_version, 1);
+        assert!(!db.updated_at.trim().is_empty());
+
+        for id in ["v1280", "v5502", "v16044", "v29066", "v36687", "v59728"] {
+            let (matched, entry) = db.lookup(id).unwrap_or_else(|| panic!("missing {id}"));
+            assert_eq!(matched, id);
+            assert!(!entry.title.trim().is_empty());
+            assert!(!entry.engine.trim().is_empty());
+            assert!(
+                entry.languages.contains_key(&entry.default_language),
+                "{id} default_language `{}` missing in languages map",
+                entry.default_language
+            );
+            for (lang, stats) in &entry.languages {
+                assert!(stats.chars_no_punct > 0, "{id} {lang} chars_no_punct == 0");
+                assert!(stats.total_chars >= stats.chars_no_punct, "{id} {lang} total < no_punct");
+                assert!(stats.unique_chars <= stats.chars_no_punct, "{id} {lang} unique > total");
+                assert!(stats.lines > 0, "{id} {lang} lines == 0");
+                assert!(stats.unique_lines <= stats.lines, "{id} {lang} unique_lines > lines");
+            }
+        }
+
+        // Numeric and uppercase lookup parity
+        assert_eq!(db.lookup("59728").map(|(k, _)| k).as_deref(), Some("v59728"));
+        assert_eq!(db.lookup("V36687").map(|(k, _)| k).as_deref(), Some("v36687"));
+    }
+
+    #[test]
+    fn test_known_db_fallback_only_on_encrypted_or_unknown() {
+        use vn_wordcount::ScanSource;
+
+        // 1. Empty/unknown directory + matching --vndb-id -> triggers known_db fallback (multilingual v59728)
+        let empty_dir = TempDir::new().unwrap();
+        let res = scan_game_dir_with_options(
+            empty_dir.path(),
+            &ScanOptions {
+                sample_count: 5,
+                vndb_id: Some("59728".into()),
+                known_db: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(res.status, ScanStatus::Supported);
+        assert_eq!(res.source, ScanSource::KnownDb);
+        assert_eq!(res.detected_language, DetectedLanguage::Mixed);
+        assert_eq!(res.total_chars_no_punct, 419_809);
+        assert_eq!(res.jp_chars_no_punct, 419_809);
+        assert_eq!(res.cn_chars_no_punct, 325_672);
+        assert!(res.samples.is_empty());
+        assert!(res.notes.iter().any(|n| n.contains("ja (primary): 419809 chars")));
+        assert!(res.notes.iter().any(|n| n.contains("zh-Hans: 325672 chars")));
+        assert!(res.notes.iter().any(|n| n.contains("zh-Hant: 325677 chars")));
+        assert!(res.notes.iter().any(|n| n.contains("en: 913287 chars")));
+
+        // Verify JSON serialization contains additive `"source": "known_db"` and `schema_version: 1`
+        let json = serde_json::to_value(&res).unwrap();
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["source"], "known_db");
+
+        // 2. Local scan succeeds with real dialogue -> MUST NOT override even if --vndb-id matches DB!
+        let local_dir = TempDir::new().unwrap();
+        std::fs::write(local_dir.path().join("startup.tjs"), "// krkr").unwrap();
+        std::fs::write(
+            local_dir.path().join("chapter01.ks"),
+            "「こんにちは、先輩！今日もいい天気ですね。」\n「うん、本当に気持ちいい朝だよ。」\n",
+        )
+        .unwrap();
+        let local_res = scan_game_dir_with_options(
+            local_dir.path(),
+            &ScanOptions {
+                sample_count: 5,
+                vndb_id: Some("v59728".into()),
+                known_db: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(local_res.engine_id, "kirikiri");
+        assert_eq!(local_res.status, ScanStatus::Supported);
+        assert_eq!(local_res.source, ScanSource::LocalScan);
+        assert_eq!(local_res.line_count, 2);
+        assert!(local_res.total_chars_no_punct < 100);
+
+        // 3. External --known-db override takes priority over built-in DB
+        let ext_dir = TempDir::new().unwrap();
+        let ext_db = ext_dir.path().join("custom_known.json");
+        std::fs::write(
+            &ext_db,
+            r#"{
+              "schema_version": 1,
+              "updated_at": "2026-12-18",
+              "games": {
+                "v999999": {
+                  "title": "Synthetic Test VN",
+                  "engine": "Synthetic Encrypted",
+                  "default_language": "zh-Hant",
+                  "languages": {
+                    "zh-Hant": {
+                      "total_chars": 12000,
+                      "chars_no_punct": 10000,
+                      "unique_chars": 9500,
+                      "lines": 500,
+                      "unique_lines": 480
+                    }
+                  },
+                  "note": "Synthetic test entry"
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let ext_res = scan_game_dir_with_options(
+            empty_dir.path(),
+            &ScanOptions {
+                sample_count: 5,
+                vndb_id: Some("V999999".into()),
+                known_db: Some(ext_db),
+            },
+        )
+        .unwrap();
+        assert_eq!(ext_res.status, ScanStatus::Supported);
+        assert_eq!(ext_res.source, ScanSource::KnownDb);
+        assert_eq!(ext_res.detected_language, DetectedLanguage::Chinese);
+        assert_eq!(ext_res.total_chars_no_punct, 10_000);
+        assert_eq!(ext_res.cn_chars_no_punct, 10_000);
+        assert!(ext_res.notes.iter().any(|n| n.contains("zh-Hant (primary): 10000 chars")));
     }
 }

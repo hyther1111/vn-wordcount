@@ -71,6 +71,10 @@ pub struct VfsScanOptions {
     pub probe_dll_override: Option<PathBuf>,
     /// Locale Emulator launch mode (`Auto` by default).
     pub locale: VfsLocale,
+    /// Optional VNDB ID for `known_wordcounts.json` fallback when VFS scanning yields no dialogue.
+    pub vndb_id: Option<String>,
+    /// Optional path to an external `known_wordcounts.json` override file.
+    pub known_db: Option<PathBuf>,
 }
 
 impl Default for VfsScanOptions {
@@ -82,6 +86,8 @@ impl Default for VfsScanOptions {
             exe_override: None,
             probe_dll_override: None,
             locale: VfsLocale::Auto,
+            vndb_id: None,
+            known_db: None,
         }
     }
 }
@@ -441,7 +447,49 @@ pub fn vfs_scan_game_dir(
     game_dir: impl AsRef<Path>,
     opts: &VfsScanOptions,
 ) -> Result<ScanResult, ScanError> {
-    win_impl::vfs_scan_game_dir_win(game_dir.as_ref(), opts)
+    let input = game_dir.as_ref();
+    if !input.exists() {
+        return Err(ScanError::PathNotFound(
+            input.to_string_lossy().into_owned(),
+        ));
+    }
+    let start = Instant::now();
+    match win_impl::vfs_scan_game_dir_win(input, opts) {
+        Ok(mut res) => {
+            if crate::known_db::apply_known_db_fallback(
+                &mut res,
+                opts.vndb_id.as_deref(),
+                opts.known_db.as_deref(),
+            )? {
+                let resolved = resolve_nested_game_dir(input);
+                apply_runtime_cn_patch_flag(&mut res, input, &resolved);
+                res.elapsed_ms = start.elapsed().as_millis() as u64;
+            }
+            Ok(res)
+        }
+        Err(e) => {
+            if opts.vndb_id.is_some() {
+                let mut fallback = ScanResult::empty(
+                    input,
+                    "kirikiri",
+                    "Kirikiri / KAG (VFS)",
+                    ScanStatus::EncryptedUnsupported,
+                );
+                fallback.notes.push(format!("VFS scan failed: {e}"));
+                if crate::known_db::apply_known_db_fallback(
+                    &mut fallback,
+                    opts.vndb_id.as_deref(),
+                    opts.known_db.as_deref(),
+                )? {
+                    let resolved = resolve_nested_game_dir(input);
+                    apply_runtime_cn_patch_flag(&mut fallback, input, &resolved);
+                    fallback.elapsed_ms = start.elapsed().as_millis() as u64;
+                    return Ok(fallback);
+                }
+            }
+            Err(e)
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1067,6 +1115,7 @@ mod win_impl {
 
         let scan_opts = ScanOptions {
             sample_count: opts.sample_count,
+            ..ScanOptions::default()
         };
         let mut result = ScanResult::from_counter(
             input_path,
