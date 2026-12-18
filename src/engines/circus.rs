@@ -560,7 +560,7 @@ pub fn extract_mes_raw_dialogue_bytes(data: &[u8]) -> Vec<Vec<u8>> {
     // In CIRCUS MES bytecode, every dialogue line ends with:
     //   <text_op> <shifted_bytes...> 0x00 <wait_op> 0x00 0x00
     // where:
-    //   v1/v2 (CLAND1, ARPG, Eternal Fantasy): text_op in {0x4B, 0x4D, 0x4E, 0x50, 0x51}, wait_op == 0x07 (or 0x06)
+    //   v1/v2: text_op in {0x4B..=0x4E, 0x50, 0x51}, wait_op == 0x07 (or 0x06)
     //   v3 (Dal Segno, D.C.4): text_op in {0x61, 0x6B, 0x62, 0x6C}, wait_op == 0x06 (or 0x07)
     // Scan for `<op>` followed by shifted CJK bytes terminated by `0x00`, followed by `(0x06|0x07) 0x00 0x00`
     // (or `0x06 0x01 0x00` in D.C.4 auto-continue lines!).
@@ -570,7 +570,12 @@ pub fn extract_mes_raw_dialogue_bytes(data: &[u8]) -> Vec<Vec<u8>> {
         let is_text_op = if is_v3 {
             matches!(op, 0x61 | 0x6B | 0x62 | 0x6C)
         } else {
+            // Some versions store a 0x4B speaker followed by 0x4C dialogue.
+            // Only the dialogue has a wait trailer. Match at the start of the
+            // record so a shifted trail byte cannot be taken for this opcode.
             matches!(op, 0x4B | 0x4D | 0x4E | 0x50 | 0x51)
+                || (op == 0x4C
+                    && (i == 0 || code[i - 1] == 0 || (i >= 3 && code[i - 3] == 0x03)))
         };
 
         if is_text_op {

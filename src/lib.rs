@@ -260,7 +260,7 @@ pub fn scan_game_dir(path: impl AsRef<Path>) -> Result<ScanResult, ScanError> {
 
 /// Scan a single game directory with custom [`ScanOptions`].
 ///
-/// Automatically resolves one level of nested extraction folder (e.g., `GameName/Subfolder/game.exe`).
+/// Automatically resolves up to two levels of nested extraction folders.
 /// Strictly read-only and in-memory.
 pub fn scan_game_dir_with_options(
     path: impl AsRef<Path>,
@@ -375,7 +375,7 @@ fn is_runtime_cn_patch_indicator_filename(name: &str) -> bool {
 }
 
 /// If `dir` contains no `.exe` or major archive files at its top level and has a single
-/// child directory (or one child directory containing `.exe`/archives), descend one level.
+/// child directory, look through up to two wrappers for game markers.
 pub fn resolve_nested_game_dir(dir: &Path) -> PathBuf {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return dir.to_path_buf();
@@ -410,9 +410,23 @@ pub fn resolve_nested_game_dir(dir: &Path) -> PathBuf {
         return dir.to_path_buf();
     }
 
-    // If exactly one subdirectory exists, check if descending one level finds game files
+    // An extra disc wrapper may contain only the actual installation.
+    // Never descend through a directory with its own assets or sibling games.
     if subdirs.len() == 1 {
         let child = &subdirs[0];
+        if !is_ignored_dir_name(child) {
+            if let Ok(mut entries) = std::fs::read_dir(child) {
+                if let (Some(Ok(only)), None) = (entries.next(), entries.next()) {
+                    let nested = only.path();
+                    if only.file_type().is_ok_and(|t| t.is_dir())
+                        && !is_ignored_dir_name(&nested)
+                        && dir_has_top_exe(&nested)
+                    {
+                        return nested;
+                    }
+                }
+            }
+        }
         if dir_has_game_markers(child) {
             return child.clone();
         }

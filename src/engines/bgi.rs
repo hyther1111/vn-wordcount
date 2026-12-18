@@ -36,69 +36,35 @@ impl EngineScanner for BgiScanner {
     }
 
     fn detect(&self, game_dir: &Path) -> Option<EngineConfidence> {
-        if let Ok(rd) = std::fs::read_dir(game_dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_file()
-                    && p.extension()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|s| s.eq_ignore_ascii_case("arc"))
-                    && is_bgi_arc(&p)
-                {
-                    return Some(EngineConfidence::Exact);
-                }
-            }
+        if bgi_files(game_dir).any(|path| is_arc_path(&path) && is_bgi_arc(&path)) {
+            return Some(EngineConfidence::Exact);
         }
-        // Loose compiled BGI scripts
-        if let Ok(rd) = std::fs::read_dir(game_dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_file() && has_bgi_script_or_dsc_magic(&p) {
-                    return Some(EngineConfidence::High);
-                }
-            }
-        }
-        None
+        std::fs::read_dir(game_dir)
+            .ok()?
+            .flatten()
+            .any(|e| e.path().is_file() && has_bgi_script_or_dsc_magic(&e.path()))
+            .then_some(EngineConfidence::High)
     }
 
     fn scan(&self, game_dir: &Path, opts: &ScanOptions) -> Result<ScanResult, ScanError> {
         let mut notes = Vec::new();
-        let mut arc_files: Vec<PathBuf> = Vec::new();
-        let mut loose_scripts: Vec<PathBuf> = Vec::new();
+        let mut arc_files = Vec::new();
+        let mut loose_scripts = Vec::new();
 
-        if let Ok(rd) = std::fs::read_dir(game_dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if !p.is_file() {
-                    continue;
+        for path in bgi_files(game_dir) {
+            if is_arc_path(&path) {
+                if is_bgi_arc(&path) {
+                    arc_files.push(path);
                 }
-                if p.extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case("arc"))
-                {
-                    if is_bgi_arc(&p) {
-                        arc_files.push(p);
-                    }
-                } else if has_bgi_script_or_dsc_magic(&p) {
-                    loose_scripts.push(p);
-                }
+            } else if has_bgi_script_or_dsc_magic(&path) {
+                loose_scripts.push(path);
             }
         }
-        arc_files.sort();
+        // Base packs may live one level down. Root patch archives win on name collisions.
+        arc_files.sort_by(|a, b| {
+            (a.parent() == Some(game_dir), a).cmp(&(b.parent() == Some(game_dir), b))
+        });
         loose_scripts.sort();
-
-        // Also check direct non-ignored subdirs (depth 2) for loose unarchived BGI scripts
-        for entry in WalkDir::new(game_dir)
-            .min_depth(2)
-            .max_depth(2)
-            .into_iter()
-            .filter_entry(|e| !is_ignored_dir_name(e.path()))
-            .flatten()
-        {
-            if entry.file_type().is_file() && has_bgi_script_or_dsc_magic(entry.path()) {
-                loose_scripts.push(entry.into_path());
-            }
-        }
 
         // Deduplicate BGI scripts by lowercased stem across `.arc` archives and loose files
         // so patch `.arc` files and loose patch scripts cleanly override base `.arc` scripts.
@@ -107,7 +73,7 @@ impl EngineScanner for BgiScanner {
         let mut dsc_decompressed = 0usize;
         let mut superseded = 0usize;
 
-        // Scan top-level BGI .arc files (only reading script entries; skips media .arc files fast)
+        // Only read script entries, skipping media archives quickly.
         for arc_path in &arc_files {
             let Ok(mut f) = File::open(arc_path) else {
                 continue;
@@ -373,6 +339,21 @@ impl EngineScanner for BgiScanner {
 
         Ok(res)
     }
+}
+
+fn bgi_files(game_dir: &Path) -> impl Iterator<Item = PathBuf> {
+    WalkDir::new(game_dir)
+        .min_depth(1)
+        .max_depth(2)
+        .into_iter()
+        .filter_entry(|e| !e.file_type().is_dir() || !is_ignored_dir_name(e.path()))
+        .flatten()
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.into_path())
+}
+
+fn is_arc_path(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("arc"))
 }
 
 fn is_bgi_arc(path: &Path) -> bool {
@@ -684,7 +665,8 @@ pub fn extract_bgi_script_raw_strings(script: &[u8]) -> Vec<Vec<u8>> {
     // Because bytecode precedes the string pool, tightening `code_end = code_end.min(abs_off)`
     // converges cleanly to the true bytecode/string-table boundary even when repacked Chinese
     // patches append translated strings past non-text padding bytes near EOF.
-    let mut ordered_offsets: Vec<usize> = Vec::new();
+    let mut pushes = Vec::new();
+    let mut traced_speakers = std::collections::HashSet::new();
     let mut code_end = script.len();
     let mut pos = code_start;
     while pos + 8 <= code_end {
@@ -708,7 +690,19 @@ pub fn extract_bgi_script_raw_strings(script: &[u8]) -> Vec<Vec<u8>> {
                         .all(|&b| b == b'\n' || b == b'\r' || b == b'\t' || b >= 0x20)
                 {
                     code_end = code_end.min(abs_off);
-                    ordered_offsets.push(abs_off);
+                    // Debug builds push both source locations and tracing strings
+                    // through the same string pool as the message arguments.
+                    let source_path = matches!(
+                        slice, [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()
+                    );
+                    let trace = slice.strip_prefix(b"PrintMessage ").filter(|_| {
+                        script[pos + 8..].starts_with(&[0x3f, 0, 0, 0, 1, 0, 0, 0, 0xfb, 0, 0, 0])
+                    });
+                    if let Some(name) = trace {
+                        traced_speakers.insert(name);
+                    } else if !source_path && is_bgi_text_slice(slice) {
+                        pushes.push((slice, pos));
+                    }
                     pos += 8;
                     continue;
                 }
@@ -718,15 +712,17 @@ pub fn extract_bgi_script_raw_strings(script: &[u8]) -> Vec<Vec<u8>> {
     }
 
     let mut out = Vec::new();
-    if !ordered_offsets.is_empty() {
-        for abs_off in ordered_offsets {
-            let end = memchr::memchr(0, &script[abs_off..])
-                .map(|k| abs_off + k)
-                .unwrap_or(script.len());
-            let slice = &script[abs_off..end];
-            if is_bgi_text_slice(slice) {
-                out.push(slice.to_vec());
+    if code_end < script.len() {
+        for (slice, pos) in pushes {
+            // A trace confirms the first argument of a two-string 0x140
+            // instruction is a speaker. Keep the same text in message position.
+            if traced_speakers.contains(slice)
+                && script[pos + 8..].starts_with(&3u32.to_le_bytes())
+                && script.get(pos + 16..pos + 20) == Some(&0x140u32.to_le_bytes())
+            {
+                continue;
             }
+            out.push(slice.to_vec());
         }
         return out;
     }

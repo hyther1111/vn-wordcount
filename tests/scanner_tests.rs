@@ -259,6 +259,56 @@ fn test_circus_mes_v1_v3_and_pck() {
 }
 
 #[test]
+fn classic_mes_speaker_and_high_line_id() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("disc/game/AdvData/MES");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(tmp.path().join("disc/game/demo.exe"), b"MZ").unwrap();
+    let mut data = vec![1, 0, 0, 0, 8, 0, 0, 0];
+    let raw = encoding_rs::SHIFT_JIS.encode("ひらがなのテストです。").0;
+    let shifted: Vec<_> = raw.iter().map(|b| b.wrapping_sub(32)).collect();
+    for prefix in [&[0x4b, 0x62, 0xa0, 0][..], &[3, 7, 1]] {
+        data.extend_from_slice(prefix);
+        data.push(0x4c);
+        data.extend_from_slice(&shifted);
+        data.extend_from_slice(&[0, 7, 0, 0]);
+    }
+    data.push(0x4c);
+    data.extend_from_slice(&shifted);
+    data.extend_from_slice(&[0, 7]); // truncated wait
+    assert_eq!(extract_mes_raw_dialogue_bytes(&data), [raw.to_vec(), raw.to_vec()]);
+    std::fs::write(dir.join("scene.mes"), data).unwrap();
+    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions::default()).unwrap();
+    assert_eq!(res.engine_id, "circus");
+    assert_eq!(res.line_count, 2);
+}
+
+#[test]
+fn bgi_debug_references_are_not_messages() {
+    let mut script = b"BurikoCompiledScriptVer1.00\0".to_vec();
+    script.extend_from_slice(&4u32.to_le_bytes());
+    let code = [3u32, 0, 3, 0, 3, 0, 0x140, 3, 0, 0x3f, 1, 0xfb];
+    for word in code {
+        script.extend_from_slice(&word.to_le_bytes());
+    }
+    let line = "「これはテストです。」";
+    for (index, s) in [
+        (1, r"X:\仮\source file.txt"),
+        (3, "ひらがな"),
+        (5, line),
+        (8, "PrintMessage ひらがな"),
+    ] {
+        let offset = (script.len() - 32) as u32;
+        let pos = 32 + 4 * index;
+        script[pos..pos + 4].copy_from_slice(&offset.to_le_bytes());
+        script.extend_from_slice(&encoding_rs::SHIFT_JIS.encode(s).0);
+        script.push(0);
+    }
+    let strings = extract_bgi_script_raw_strings(&script);
+    assert_eq!(strings, [encoding_rs::SHIFT_JIS.encode(line).0.to_vec()]);
+}
+
+#[test]
 fn test_bgi_arc_dsc_and_compiled_script() {
     // 1. Build a synthetic BurikoCompiledScriptVer1.00
     let dialogue = "「刀を抜く時が来たようだな。」";
@@ -296,6 +346,16 @@ fn test_bgi_arc_dsc_and_compiled_script() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name, "ch01_001");
     assert_eq!(entries[0].size as usize, script.len());
+
+    // Nested packs are discoverable even without a root system pack.
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("game.exe"), b"MZ").unwrap();
+    std::fs::create_dir(tmp.path().join("packs")).unwrap();
+    std::fs::write(tmp.path().join("packs/story.ARC"), &arc).unwrap();
+    let scan = || scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 1 }).unwrap();
+    assert_eq!(scan().samples, [dialogue]);
+    std::fs::write(tmp.path().join("patch.arc"), &arc).unwrap();
+    assert_eq!(scan().line_count, 1);
 
     // 3. Synthetic DSC FORMAT 1.00 stream with fixed 1-bit codes for 2 symbols ('A' and 'B')
     let key: u32 = 0x1234_5678;
@@ -590,6 +650,19 @@ fn build_synthetic_xp3(entries: &[(&str, &[u8])]) -> Vec<u8> {
     xp3.extend_from_slice(&(raw_index.len() as u64).to_le_bytes());
     xp3.extend_from_slice(&raw_index);
     xp3
+}
+
+#[test]
+fn kirikiri_opaque_index_names_and_loose_override() {
+    let tmp = TempDir::new().unwrap();
+    let mut xp3 = build_synthetic_xp3(&[("壱", &[0x95; 32])]);
+    let info = xp3.windows(4).position(|w| w == b"info").unwrap();
+    xp3[info + 12..info + 16].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    std::fs::write(tmp.path().join("data.xp3"), xp3).unwrap();
+    let scan = || scan_game_dir_with_options(tmp.path(), &ScanOptions::default()).unwrap();
+    assert_eq!(scan().status, ScanStatus::EncryptedUnsupported);
+    std::fs::write(tmp.path().join("scene.ks"), "「これはテストです。」[p]\n").unwrap();
+    assert_eq!(scan().line_count, 1);
 }
 
 #[test]
@@ -2182,49 +2255,8 @@ fn test_unity_nrbf_and_unityfs_textasset_scanners() {
     assert_eq!(res.detected_language, DetectedLanguage::Chinese);
 
     // 2. Test pure-Rust LZ4 block decompressor + UnityFS + SerializedFile TextAsset (`classID = 49`)
-    let script_name = "chapter01";
     let script_body = "「桜の花びらが風に舞っている。春が来たんだね、先輩。」\n「うん、本当にきれいな景色だね。これからもずっと一緒だよ。」";
-    let mut ta_obj = Vec::new();
-    ta_obj.extend_from_slice(&(script_name.len() as u32).to_le_bytes());
-    ta_obj.extend_from_slice(script_name.as_bytes());
-    while ta_obj.len() % 4 != 0 {
-        ta_obj.push(0);
-    }
-    ta_obj.extend_from_slice(&(script_body.len() as u32).to_le_bytes());
-    ta_obj.extend_from_slice(script_body.as_bytes());
-    while ta_obj.len() % 4 != 0 {
-        ta_obj.push(0);
-    }
-
-    // Build minimal Unity SerializedFile v17 (little-endian) containing 1 TextAsset (`classID = 49`)
-    let mut meta = Vec::new();
-    meta.extend_from_slice(b"2019.4.0f1\0");
-    meta.extend_from_slice(&19i32.to_le_bytes()); // targetPlatform
-    meta.push(0u8); // enableTypeTree = false
-    meta.extend_from_slice(&1u32.to_le_bytes()); // type_count = 1
-    meta.extend_from_slice(&49i32.to_le_bytes()); // classID = 49 (TextAsset)
-    meta.push(0u8); // isStrippedType
-    meta.extend_from_slice(&(-1i16).to_le_bytes()); // scriptTypeIndex
-    meta.extend_from_slice(&[0u8; 16]); // old_type_hash
-    meta.extend_from_slice(&1u32.to_le_bytes()); // obj_count = 1
-    while (20 + meta.len()) % 4 != 0 {
-        meta.push(0);
-    }
-    meta.extend_from_slice(&1u64.to_le_bytes()); // pathID
-    meta.extend_from_slice(&0u32.to_le_bytes()); // byteStart
-    meta.extend_from_slice(&(ta_obj.len() as u32).to_le_bytes()); // byteSize
-    meta.extend_from_slice(&0i32.to_le_bytes()); // typeID = 0
-
-    let data_offset = 20 + meta.len();
-    let total_sf_size = data_offset + ta_obj.len();
-    let mut sf = Vec::new();
-    sf.extend_from_slice(&(meta.len() as u32).to_be_bytes());
-    sf.extend_from_slice(&(total_sf_size as u32).to_be_bytes());
-    sf.extend_from_slice(&17u32.to_be_bytes()); // version = 17
-    sf.extend_from_slice(&(data_offset as u32).to_be_bytes());
-    sf.extend_from_slice(&[0u8; 4]); // big_endian = 0 + reserved
-    sf.extend_from_slice(&meta);
-    sf.extend_from_slice(&ta_obj);
+    let sf = unity_text_asset("chapter01", script_body);
 
     // LZ4-encode a single literal-only block for `sf` and verify `decompress_lz4_block`
     let lz4_pack_literals = |src: &[u8]| -> Vec<u8> {
@@ -2278,6 +2310,75 @@ fn test_unity_nrbf_and_unityfs_textasset_scanners() {
     assert_eq!(assets.len(), 1);
     assert_eq!(assets[0].0, "chapter01");
     assert_eq!(assets[0].1, script_body);
+}
+
+fn unity_text_asset(script_name: &str, script_body: &str) -> Vec<u8> {
+    let mut ta_obj = Vec::new();
+    ta_obj.extend_from_slice(&(script_name.len() as u32).to_le_bytes());
+    ta_obj.extend_from_slice(script_name.as_bytes());
+    while ta_obj.len() % 4 != 0 {
+        ta_obj.push(0);
+    }
+    ta_obj.extend_from_slice(&(script_body.len() as u32).to_le_bytes());
+    ta_obj.extend_from_slice(script_body.as_bytes());
+    while ta_obj.len() % 4 != 0 {
+        ta_obj.push(0);
+    }
+
+    // Build minimal Unity SerializedFile v17 (little-endian) containing 1 TextAsset (`classID = 49`)
+    let mut meta = Vec::new();
+    meta.extend_from_slice(b"2019.4.0f1\0");
+    meta.extend_from_slice(&19i32.to_le_bytes()); // targetPlatform
+    meta.push(0u8); // enableTypeTree = false
+    meta.extend_from_slice(&1u32.to_le_bytes()); // type_count = 1
+    meta.extend_from_slice(&49i32.to_le_bytes()); // classID = 49 (TextAsset)
+    meta.push(0u8); // isStrippedType
+    meta.extend_from_slice(&(-1i16).to_le_bytes()); // scriptTypeIndex
+    meta.extend_from_slice(&[0u8; 16]); // old_type_hash
+    meta.extend_from_slice(&1u32.to_le_bytes()); // obj_count = 1
+    while (20 + meta.len()) % 4 != 0 {
+        meta.push(0);
+    }
+    meta.extend_from_slice(&1u64.to_le_bytes()); // pathID
+    meta.extend_from_slice(&0u32.to_le_bytes()); // byteStart
+    meta.extend_from_slice(&(ta_obj.len() as u32).to_le_bytes()); // byteSize
+    meta.extend_from_slice(&0i32.to_le_bytes()); // typeID = 0
+
+    let data_offset = 20 + meta.len();
+    let total_sf_size = data_offset + ta_obj.len();
+    let mut sf = Vec::new();
+    sf.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+    sf.extend_from_slice(&(total_sf_size as u32).to_be_bytes());
+    sf.extend_from_slice(&17u32.to_be_bytes()); // version = 17
+    sf.extend_from_slice(&(data_offset as u32).to_be_bytes());
+    sf.extend_from_slice(&[0u8; 4]); // big_endian = 0 + reserved
+    sf.extend_from_slice(&meta);
+    sf.extend_from_slice(&ta_obj);
+    sf
+}
+
+#[test]
+fn unity_avg_localized_text_assets() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("demo_Data");
+    std::fs::create_dir_all(data.join("StreamingAssets")).unwrap();
+    let script = concat!(
+        "@@@AVG2\\header.s\n@@MAIN\n",
+        "//コメント※注释※註釋\n^face,画像※图像※圖像\n",
+        "【なまえ】※【名字】※【名字】\n",
+        "「あいうえお」※「测试一」※「測試之一」\n",
+        "^select,あさ※早上※早上,よる※晚上※晚上\n",
+    );
+    let asset = unity_text_asset("scene", script);
+    std::fs::write(data.join("resources.assets"), &asset).unwrap();
+    std::fs::write(data.join("StreamingAssets/copy.bundle"), asset).unwrap();
+    let res = scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 3 }).unwrap();
+    assert_eq!(res.detected_language, DetectedLanguage::Mixed);
+    assert_eq!((res.files_scanned, res.line_count), (1, 3));
+    assert_eq!((res.total_chars_no_punct, res.jp_chars_no_punct), (9, 9));
+    assert_eq!(res.cn_chars_no_punct, 7);
+    assert!(res.notes.iter().any(|n| n.contains("zh_tw: 8 chars")));
+    assert_eq!(res.samples, ["「あいうえお」"]); // short choices are counted but not sampled
 }
 
 #[test]

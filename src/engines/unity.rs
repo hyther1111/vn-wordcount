@@ -14,6 +14,7 @@ use crate::count::{
 use crate::engines::EngineScanner;
 use crate::{is_ignored_dir_name, EngineConfidence, ScanError, ScanOptions, ScanResult, ScanStatus};
 use flate2::read::{DeflateDecoder, ZlibDecoder};
+use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -165,57 +166,16 @@ impl EngineScanner for UnityScanner {
         //    PS Vita `archive.psarc` containers, and `SerializedFile` `.assets` for unencrypted
         //    story `TextAsset` (`classID = 49`)
         if counter.total_chars_no_punct == 0 {
-            let mut psarc_candidates = Vec::new();
+            let mut asset_candidates = Vec::new();
             let top_psarc = game_dir.join("archive.psarc");
             if top_psarc.is_file() {
-                psarc_candidates.push(top_psarc);
+                asset_candidates.push(top_psarc);
             } else if let Some(parent) = data_dir.parent() {
                 let sibling = parent.join("archive.psarc");
                 if sibling.is_file() {
-                    psarc_candidates.push(sibling);
+                    asset_candidates.push(sibling);
                 }
             }
-            for psarc_path in &psarc_candidates {
-                let text_assets = extract_text_assets_from_psarc_file(psarc_path);
-                let mut valid_assets = 0usize;
-                for (asset_name, content) in text_assets {
-                    if let Some(sheet_lines) = extract_unity_sheet_json_dialogue(&content) {
-                        if !sheet_lines.is_empty() {
-                            for line in sheet_lines {
-                                counter.push_line(&line);
-                            }
-                            valid_assets += 1;
-                            files_scanned += 1;
-                            continue;
-                        }
-                    }
-                    if !is_story_text_asset(&asset_name, &content) {
-                        continue;
-                    }
-                    let mut hits = 0usize;
-                    for line in content.lines() {
-                        let cleaned = clean_unity_text_line(line);
-                        if !cleaned.is_empty() {
-                            counter.push_line(&cleaned);
-                            hits += 1;
-                        }
-                    }
-                    if hits >= 3 {
-                        valid_assets += 1;
-                        files_scanned += 1;
-                    }
-                }
-                if valid_assets > 0 {
-                    let rel = psarc_path
-                        .strip_prefix(game_dir)
-                        .unwrap_or(psarc_path)
-                        .to_string_lossy()
-                        .into_owned();
-                    notes.push(format!("{rel}: {valid_assets} story TextAsset entries"));
-                }
-            }
-
-            let mut asset_candidates = Vec::new();
             for name in &["resources.assets", "data.unity3d"] {
                 let p = data_dir.join(name);
                 if p.is_file() {
@@ -242,14 +202,30 @@ impl EngineScanner for UnityScanner {
                 }
             }
             asset_candidates.sort();
+            let mut seen = HashSet::new();
+            let mut avg_counters = BTreeMap::new();
+            let mut avg_files = 0;
+            let mut avg_notes = Vec::new();
             for p in &asset_candidates {
-                let text_assets = if is_unityfs_file(p) {
+                let text_assets = if p.extension().is_some_and(|ext| ext == "psarc") {
+                    extract_text_assets_from_psarc_file(p)
+                } else if is_unityfs_file(p) {
                     extract_text_assets_from_unityfs_file(p)
                 } else {
                     extract_text_assets_from_serialized_file_streaming(p)
                 };
                 let mut valid_assets = 0usize;
+                let mut localized = 0;
                 for (asset_name, content) in text_assets {
+                    // Bundles can repeat a serialized asset. Keep different translations
+                    // with the same name and intentional repetitions within a script.
+                    if !seen.insert((asset_name.clone(), Sha1::digest(content.as_bytes()))) {
+                        continue;
+                    }
+                    if ingest_avg_scenario(&content, &mut avg_counters) {
+                        localized += 1;
+                        continue;
+                    }
                     if let Some(sheet_lines) = extract_unity_sheet_json_dialogue(&content) {
                         if !sheet_lines.is_empty() {
                             for line in sheet_lines {
@@ -276,14 +252,20 @@ impl EngineScanner for UnityScanner {
                         files_scanned += 1;
                     }
                 }
+                let rel = p.strip_prefix(game_dir).unwrap_or(p).display();
+                if localized > 0 {
+                    avg_files += localized;
+                    avg_notes.push(format!("{rel}: {localized} localized AVG TextAsset entries"));
+                }
                 if valid_assets > 0 {
-                    let rel = p
-                        .strip_prefix(game_dir)
-                        .unwrap_or(p)
-                        .to_string_lossy()
-                        .into_owned();
                     notes.push(format!("{rel}: {valid_assets} story TextAsset entries"));
                 }
+            }
+            // The structured scenario supersedes heuristic hits from UI and lookup tables.
+            if avg_files > 0 {
+                return Ok(build_multilingual_unity_result(
+                    game_dir, avg_files, 0, avg_counters, opts, &mut avg_notes,
+                ));
             }
         }
 
@@ -675,6 +657,44 @@ fn describe_encrypted_database_pck(path: &Path) -> Option<EncryptedPckSummary> {
             entries.len()
         ),
     })
+}
+
+/// AVG/AVG2 stores parallel Japanese, Simplified and Traditional Chinese
+/// versions of each message in one row. Choices contain one such row per option.
+/// Require both the script header and a localized message, since ※ may
+/// just be punctuation in ordinary TextAssets.
+fn ingest_avg_scenario(
+    content: &str,
+    counters: &mut BTreeMap<String, TextCounter>,
+) -> bool {
+    let mut lines = content.trim_start_matches('\u{feff}').trim_start().lines();
+    let header = lines.next().unwrap_or_default();
+    if !header.starts_with(r"@@@AVG\") && !header.starts_with(r"@@@AVG2\") {
+        return false;
+    }
+    let mut added = false;
+    let mut message = |row: &str| {
+        let mut cells = row.split('※');
+        let (Some(ja), Some(sc), Some(tc), None) =
+            (cells.next(), cells.next(), cells.next(), cells.next())
+        else {
+            return;
+        };
+        for (lang, cell) in [("ja", ja), ("zh_cn", sc), ("zh_tw", tc)] {
+            let cleaned = clean_unity_text_line(cell);
+            if !cleaned.is_empty() {
+                added |= counters.entry(lang.to_owned()).or_default().push_line(&cleaned);
+            }
+        }
+    };
+    for line in lines.map(str::trim) {
+        if let Some(choices) = line.strip_prefix("^select,") {
+            choices.split(',').for_each(&mut message);
+        } else if !line.starts_with(['/', '@', '\\', '^', '％', '【']) {
+            message(line);
+        }
+    }
+    added
 }
 
 fn normalize_lang_header(raw: &str) -> Option<&'static str> {
