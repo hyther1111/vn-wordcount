@@ -5361,8 +5361,11 @@ mod v015_patch_overlay_tests {
             scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
         assert_eq!(res.engine_id, "bgi");
         assert_eq!(res.status, ScanStatus::Supported);
-        assert_eq!(res.detected_language, DetectedLanguage::Chinese);
+        assert_eq!(res.detected_language, DetectedLanguage::Mixed);
+        assert!(!res.has_runtime_cn_patch);
         assert_eq!(res.line_count, 2);
+        assert!(res.cn_chars_no_punct > 0);
+        assert!(res.jp_chars_no_punct > 0);
         assert!(res
             .notes
             .iter()
@@ -5393,7 +5396,10 @@ mod v015_patch_overlay_tests {
         let res_fvp =
             scan_game_dir_with_options(tmp_fvp.path(), &ScanOptions { sample_count: 5 }).unwrap();
         assert_eq!(res_fvp.engine_id, "fvp");
-        assert_eq!(res_fvp.detected_language, DetectedLanguage::Chinese);
+        assert_eq!(res_fvp.detected_language, DetectedLanguage::Mixed);
+        assert!(res_fvp.cn_chars_no_punct > 0);
+        assert!(res_fvp.jp_chars_no_punct > 0);
+        assert!(!res_fvp.has_runtime_cn_patch);
         assert!(res_fvp.notes.iter().any(|n| n.contains(".game.hcb")));
 
         // 2. Electron unpacked `resources/app/` overrides `resources/app.asar`
@@ -5426,7 +5432,9 @@ mod v015_patch_overlay_tests {
         let res_el =
             scan_game_dir_with_options(tmp_el.path(), &ScanOptions { sample_count: 5 }).unwrap();
         assert_eq!(res_el.engine_id, "electron_asar");
-        assert_eq!(res_el.detected_language, DetectedLanguage::Chinese);
+        assert_eq!(res_el.detected_language, DetectedLanguage::Mixed);
+        assert!(res_el.cn_chars_no_punct > 0);
+        assert!(res_el.jp_chars_no_punct > 0);
         assert_eq!(res_el.line_count, 2);
         assert!(res_el.notes.iter().any(|n| n.contains("overrides app.asar")));
     }

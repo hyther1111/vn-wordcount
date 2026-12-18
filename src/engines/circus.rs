@@ -187,8 +187,8 @@ impl EngineScanner for CircusScanner {
         }
 
         // Check Enigma Virtual Box (`EVB\0`) containers for virtual `.mes` overrides
-        let mut evb_mes_hits = 0usize;
-        let mut evb_superseded = 0usize;
+        let mut evb_mes_by_name: std::collections::BTreeMap<String, Vec<Vec<u8>>> =
+            std::collections::BTreeMap::new();
         for evb_path in crate::engines::evb::find_evb_containers(game_dir, 1) {
             let Ok(mut ef) = File::open(&evb_path) else {
                 continue;
@@ -207,11 +207,8 @@ impl EngineScanner for CircusScanner {
                 };
                 let extracted = extract_mes_raw_dialogue_bytes(&blob);
                 if !extracted.is_empty() {
-                    if mes_by_name.insert(fname, extracted).is_some() {
-                        evb_superseded += 1;
-                    }
+                    evb_mes_by_name.insert(fname, extracted);
                     this_evb += 1;
-                    evb_mes_hits += 1;
                 }
             }
             if this_evb > 0 {
@@ -220,12 +217,24 @@ impl EngineScanner for CircusScanner {
                 }
             }
         }
+
+        // Preserve base `.mes` snapshot if EVB overrides them so we can report original JP counts alongside CN
+        let base_mes_snapshot = if !evb_mes_by_name.is_empty() && !mes_by_name.is_empty() {
+            Some(mes_by_name.clone())
+        } else {
+            None
+        };
+        let mut evb_superseded = 0usize;
+        for (fname, extracted) in evb_mes_by_name {
+            if mes_by_name.insert(fname, extracted).is_some() {
+                evb_superseded += 1;
+            }
+        }
         if evb_superseded > 0 {
             notes.push(format!(
                 "EVB overlay deduplicated {evb_superseded} superseded .mes scripts"
             ));
         }
-        let _ = evb_mes_hits;
 
         for (_name, blob) in pck_mes_blobs.iter().chain(tcd_mes_blobs.iter()) {
             let extracted = extract_mes_raw_dialogue_bytes(blob);
@@ -277,7 +286,7 @@ impl EngineScanner for CircusScanner {
             ScanStatus::EncryptedUnsupported
         };
 
-        Ok(ScanResult::from_counter(
+        let mut res = ScanResult::from_counter(
             game_dir,
             self.id(),
             engine_label,
@@ -287,7 +296,35 @@ impl EngineScanner for CircusScanner {
             &counter,
             opts,
             notes,
-        ))
+        );
+
+        if let Some(base_mes) = base_mes_snapshot {
+            let mut base_samples: Vec<&[u8]> = Vec::new();
+            for extracted in base_mes.values() {
+                for s in extracted.iter().take(8) {
+                    if base_samples.len() < 400 {
+                        base_samples.push(s.as_slice());
+                    }
+                }
+                if base_samples.len() >= 400 {
+                    break;
+                }
+            }
+            let base_enc = detect_legacy_encoding_for_corpus(&base_samples);
+            let mut base_counter = TextCounter::new();
+            for file_strs in base_mes.values() {
+                for raw in file_strs {
+                    let (decoded, _, _) = base_enc.decode(raw);
+                    let cleaned = clean_circus_text(&decoded);
+                    if !cleaned.is_empty() && is_likely_dialogue(&cleaned) {
+                        base_counter.push_line(&cleaned);
+                    }
+                }
+            }
+            crate::apply_base_jp_companion(&mut res, &base_counter, "Advdata/MES");
+        }
+
+        Ok(res)
     }
 }
 

@@ -173,12 +173,17 @@ impl EngineScanner for QlieScanner {
 
         let mut open_files: BTreeMap<PathBuf, File> = BTreeMap::new();
         let mut counter = TextCounter::new();
+        let mut base_jp_counter = TextCounter::new();
         let mut files_scanned = 0usize;
         let mut files_encrypted_skipped = 0usize;
+        let has_evb_overlay = !evb_scripts.is_empty();
 
-        // First scan pack scripts that aren't overridden by loose or EVB scripts
+        // First scan pack scripts (recording superseded base pack scripts into `base_jp_counter`
+        // when EVB overrides them so both original JP and patched CN totals can be reported)
         for (norm_key, (pack_path, common_key, entry)) in &winning_scripts {
-            if loose_scripts.contains_key(norm_key) || evb_scripts.contains_key(norm_key) {
+            let overridden_by_loose = loose_scripts.contains_key(norm_key);
+            let overridden_by_evb = evb_scripts.contains_key(norm_key);
+            if overridden_by_loose {
                 continue;
             }
             if !is_story_script_path(norm_key, has_scenario_dir) {
@@ -192,7 +197,9 @@ impl EngineScanner for QlieScanner {
 
             if !open_files.contains_key(pack_path) {
                 let Ok(f) = File::open(pack_path) else {
-                    files_encrypted_skipped += 1;
+                    if !overridden_by_evb {
+                        files_encrypted_skipped += 1;
+                    }
                     continue;
                 };
                 open_files.insert(pack_path.clone(), f);
@@ -203,13 +210,22 @@ impl EngineScanner for QlieScanner {
 
             let Ok(raw_bytes) = read_qlie_entry_bytes(f, entry, *common_key, code_table.as_ref())
             else {
-                files_encrypted_skipped += 1;
+                if !overridden_by_evb {
+                    files_encrypted_skipped += 1;
+                }
                 continue;
             };
 
             let text = decode_bytes(&raw_bytes, EncodingHint::Auto);
-            files_scanned += 1;
-            extract_qlie_script_dialogue(&text, &mut counter);
+            if overridden_by_evb {
+                extract_qlie_script_dialogue(&text, &mut base_jp_counter);
+            } else {
+                files_scanned += 1;
+                extract_qlie_script_dialogue(&text, &mut counter);
+                if has_evb_overlay {
+                    extract_qlie_script_dialogue(&text, &mut base_jp_counter);
+                }
+            }
         }
 
         // Scan EVB `.pack` `.s` script overrides (not overridden by loose `.s` files)
@@ -247,7 +263,7 @@ impl EngineScanner for QlieScanner {
             ScanStatus::EncryptedUnsupported
         };
 
-        Ok(ScanResult::from_counter(
+        let mut res = ScanResult::from_counter(
             game_dir,
             self.id(),
             self.display_name(),
@@ -257,7 +273,11 @@ impl EngineScanner for QlieScanner {
             &counter,
             opts,
             notes,
-        ))
+        );
+        if has_evb_overlay {
+            crate::apply_base_jp_companion(&mut res, &base_jp_counter, "base .pack archives");
+        }
+        Ok(res)
     }
 }
 

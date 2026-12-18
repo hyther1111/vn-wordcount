@@ -223,6 +223,7 @@ impl EngineScanner for BgiScanner {
 
         // Check Enigma Virtual Box (`EVB\0`) containers (e.g. `BGI_CHS.exe`) for virtual compiled
         // BGI scripts that override base `.arc` scripts cleanly by lowercase stem.
+        let mut evb_scripts: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
         for evb_path in crate::engines::evb::find_evb_containers(game_dir, 1) {
             let Ok(mut ef) = File::open(&evb_path) else {
                 continue;
@@ -263,15 +264,25 @@ impl EngineScanner for BgiScanner {
                 }
                 let strings = extract_bgi_script_raw_strings(&script_bytes);
                 let key = fname.to_ascii_lowercase();
-                if per_script_raw_strings.insert(key, strings).is_some() {
-                    superseded += 1;
-                }
+                evb_scripts.insert(key, strings);
                 evb_hits += 1;
             }
             if evb_hits > 0 {
                 if let Some(name) = evb_path.file_name().and_then(|s| s.to_str()) {
                     notes.push(format!("{name} (EVB): {evb_hits} virtual compiled scripts"));
                 }
+            }
+        }
+
+        let base_scripts_snapshot = if !evb_scripts.is_empty() && !per_script_raw_strings.is_empty()
+        {
+            Some(per_script_raw_strings.clone())
+        } else {
+            None
+        };
+        for (key, strings) in evb_scripts {
+            if per_script_raw_strings.insert(key, strings).is_some() {
+                superseded += 1;
             }
         }
 
@@ -322,7 +333,7 @@ impl EngineScanner for BgiScanner {
             ScanStatus::Unknown
         };
 
-        Ok(ScanResult::from_counter(
+        let mut res = ScanResult::from_counter(
             game_dir,
             self.id(),
             self.display_name(),
@@ -332,7 +343,35 @@ impl EngineScanner for BgiScanner {
             &counter,
             opts,
             notes,
-        ))
+        );
+
+        if let Some(base_scripts) = base_scripts_snapshot {
+            let mut base_samples: Vec<&[u8]> = Vec::new();
+            for strings in base_scripts.values() {
+                for s in strings.iter().take(6) {
+                    if base_samples.len() < 400 {
+                        base_samples.push(s.as_slice());
+                    }
+                }
+                if base_samples.len() >= 400 {
+                    break;
+                }
+            }
+            let base_enc = detect_legacy_encoding_for_corpus(&base_samples);
+            let mut base_counter = TextCounter::new();
+            for script_strs in base_scripts.values() {
+                for raw in script_strs {
+                    let (decoded, _, _) = base_enc.decode(raw);
+                    let cleaned = clean_bgi_text(&decoded);
+                    if !cleaned.is_empty() && is_bgi_dialogue(&cleaned) {
+                        base_counter.push_line(&cleaned);
+                    }
+                }
+            }
+            crate::apply_base_jp_companion(&mut res, &base_counter, "base .arc");
+        }
+
+        Ok(res)
     }
 }
 

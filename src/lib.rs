@@ -295,7 +295,8 @@ pub(crate) fn apply_runtime_cn_patch_flag(
     input_dir: &Path,
     resolved_dir: &Path,
 ) {
-    let is_predominantly_jp = res.total_chars_no_punct > 0
+    let is_predominantly_jp = res.detected_language == DetectedLanguage::Japanese
+        && res.total_chars_no_punct > 0
         && res.jp_chars_no_punct.saturating_mul(5) > res.total_chars_no_punct.saturating_mul(4);
     if !is_predominantly_jp {
         res.has_runtime_cn_patch = false;
@@ -304,6 +305,32 @@ pub(crate) fn apply_runtime_cn_patch_flag(
     let has_indicator = has_runtime_cn_patch_indicator(resolved_dir)
         || (resolved_dir != input_dir && has_runtime_cn_patch_indicator(input_dir));
     res.has_runtime_cn_patch = has_indicator;
+}
+
+/// When a localized Chinese patch overlay (e.g., EVB, dotfile `.hcb`, unpacked `resources/app/`)
+/// overrides an original Japanese base script corpus, attach the base Japanese totals to the
+/// Chinese `ScanResult` without disturbing primary totals/samples, and mark `Mixed`.
+pub(crate) fn apply_base_jp_companion(
+    res: &mut ScanResult,
+    base_jp: &count::TextCounter,
+    source_label: &str,
+) {
+    if res.detected_language != DetectedLanguage::Chinese
+        || res.total_chars_no_punct == 0
+        || base_jp.detected_language() != DetectedLanguage::Japanese
+        || base_jp.total_chars_no_punct < 10
+    {
+        return;
+    }
+    res.jp_chars_no_punct = base_jp.total_chars_no_punct;
+    res.unique_jp_chars_no_punct = base_jp.unique_chars_no_punct;
+    res.cn_chars_no_punct = res.total_chars_no_punct;
+    res.unique_cn_chars_no_punct = res.unique_chars_no_punct;
+    res.detected_language = DetectedLanguage::Mixed;
+    res.notes.push(format!(
+        "Original JP base ({source_label}): {} chars, {} unique, {} lines",
+        base_jp.total_chars_no_punct, base_jp.unique_chars_no_punct, base_jp.line_count
+    ));
 }
 
 /// Check whether `dir` (up to depth 2, skipping ignored backup/save directories) contains

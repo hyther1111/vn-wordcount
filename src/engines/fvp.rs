@@ -31,7 +31,7 @@ impl EngineScanner for FvpScanner {
     }
 
     fn scan(&self, game_dir: &Path, opts: &ScanOptions) -> Result<ScanResult, ScanError> {
-        let Some(hcb_path) = find_primary_hcb(game_dir) else {
+        let Some((hcb_path, companion_jp_path)) = find_primary_and_companion_hcb(game_dir) else {
             return Ok(ScanResult::empty(
                 game_dir,
                 self.id(),
@@ -46,32 +46,11 @@ impl EngineScanner for FvpScanner {
             notes.push(format!("Scanning FVP bytecode: {fname}"));
         }
 
-        let (raw_strings, syscalls) = parse_fvp_hcb_strings(&bytes)?;
-        if !syscalls.is_empty() {
-            notes.push(format!("Parsed {} FVP syscalls", syscalls.len()));
+        let (counter, syscalls_len, enc_name) = scan_fvp_hcb_bytes(&bytes)?;
+        if syscalls_len > 0 {
+            notes.push(format!("Parsed {syscalls_len} FVP syscalls"));
         }
-
-        let sample_refs: Vec<&[u8]> = raw_strings
-            .iter()
-            .filter(|s| s.iter().any(|&b| b >= 0x80))
-            .take(400)
-            .map(|v| v.as_slice())
-            .collect();
-        let enc = detect_legacy_encoding_for_corpus(&sample_refs);
-        notes.push(format!("Detected FVP string encoding: {}", enc.name()));
-
-        let mut counter = TextCounter::new();
-        for raw in &raw_strings {
-            // Skip pure-ASCII asset identifiers / syscall arguments
-            if !raw.iter().any(|&b| b >= 0x80) {
-                continue;
-            }
-            let (decoded, _, _) = enc.decode(raw);
-            let cleaned = clean_fvp_text(&decoded);
-            if !cleaned.is_empty() && is_fvp_dialogue(&cleaned) {
-                counter.push_line(&cleaned);
-            }
-        }
+        notes.push(format!("Detected FVP string encoding: {enc_name}"));
 
         let status = if counter.total_chars_no_punct > 0 {
             ScanStatus::Supported
@@ -79,7 +58,7 @@ impl EngineScanner for FvpScanner {
             ScanStatus::EncryptedUnsupported
         };
 
-        Ok(ScanResult::from_counter(
+        let mut res = ScanResult::from_counter(
             game_dir,
             self.id(),
             self.display_name(),
@@ -89,16 +68,55 @@ impl EngineScanner for FvpScanner {
             &counter,
             opts,
             notes,
-        ))
+        );
+
+        if let Some(jp_path) = companion_jp_path {
+            if let Ok(jp_bytes) = std::fs::read(&jp_path) {
+                if let Ok((jp_counter, _, _)) = scan_fvp_hcb_bytes(&jp_bytes) {
+                    let label = jp_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("base.hcb");
+                    crate::apply_base_jp_companion(&mut res, &jp_counter, label);
+                }
+            }
+        }
+
+        Ok(res)
     }
 }
 
-/// Find the canonical `.hcb` file in `game_dir`.
-/// When both a normal `foo.hcb` and a hidden dotfile `.foo.hcb` exist (e.g., `FVPKernel.dll`
-/// Chinese translation loaders keeping the original JP `foo.hcb` alongside patched `.foo.hcb`),
-/// prefer the hidden `.hcb` if it decodes as Chinese (GB18030/Big5) while the normal `.hcb` is
-/// Shift-JIS; otherwise prefer the non-dot-prefixed `.hcb` to avoid double-counting.
+fn scan_fvp_hcb_bytes(bytes: &[u8]) -> Result<(TextCounter, usize, &'static str), ScanError> {
+    let (raw_strings, syscalls) = parse_fvp_hcb_strings(bytes)?;
+    let sample_refs: Vec<&[u8]> = raw_strings
+        .iter()
+        .filter(|s| s.iter().any(|&b| b >= 0x80))
+        .take(400)
+        .map(|v| v.as_slice())
+        .collect();
+    let enc = detect_legacy_encoding_for_corpus(&sample_refs);
+
+    let mut counter = TextCounter::new();
+    for raw in &raw_strings {
+        if !raw.iter().any(|&b| b >= 0x80) {
+            continue;
+        }
+        let (decoded, _, _) = enc.decode(raw);
+        let cleaned = clean_fvp_text(&decoded);
+        if !cleaned.is_empty() && is_fvp_dialogue(&cleaned) {
+            counter.push_line(&cleaned);
+        }
+    }
+    Ok((counter, syscalls.len(), enc.name()))
+}
+
 fn find_primary_hcb(game_dir: &Path) -> Option<PathBuf> {
+    find_primary_and_companion_hcb(game_dir).map(|(p, _)| p)
+}
+
+/// Find the canonical `.hcb` file in `game_dir`, plus an optional companion original JP `.hcb`
+/// when a hidden dotfile `.foo.hcb` Chinese translation patch overrides `foo.hcb`.
+fn find_primary_and_companion_hcb(game_dir: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
     let Ok(rd) = std::fs::read_dir(game_dir) else {
         return None;
     };
@@ -134,11 +152,15 @@ fn find_primary_hcb(game_dir: &Path) -> Option<PathBuf> {
 
     if let (Some(norm_p), Some(hid_p)) = (normal.first(), hidden.first()) {
         if hcb_looks_chinese(hid_p) && !hcb_looks_chinese(norm_p) {
-            return Some(hid_p.clone());
+            return Some((hid_p.clone(), Some(norm_p.clone())));
         }
     }
 
-    normal.into_iter().next().or_else(|| hidden.into_iter().next())
+    normal
+        .into_iter()
+        .next()
+        .or_else(|| hidden.into_iter().next())
+        .map(|p| (p, None))
 }
 
 fn hcb_looks_chinese(path: &Path) -> bool {

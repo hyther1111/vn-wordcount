@@ -108,23 +108,17 @@ impl EngineScanner for MajiroScanner {
             }
         }
 
-        if evb_txt_counter.total_chars_no_punct >= 500 {
-            notes.push(format!(
+        let has_evb_txt = evb_txt_counter.total_chars_no_punct >= 500;
+        let evb_notes = if has_evb_txt {
+            let mut n = std::mem::take(&mut notes);
+            n.push(format!(
                 "Used localized EVB #txt scripts from {evb_txt_containers} container(s) (overrides base .mjo)"
             ));
-            return Ok(ScanResult::from_counter(
-                game_dir,
-                self.id(),
-                self.display_name(),
-                ScanStatus::Supported,
-                evb_txt_files,
-                0,
-                &evb_txt_counter,
-                opts,
-                notes,
-            ));
-        }
-        notes.clear();
+            n
+        } else {
+            notes.clear();
+            Vec::new()
+        };
 
         // Deduplicate byte-identical `.mjo` scripts shared across anthology subfolders
         // (e.g., Narcissu 10th Anniversary episodes shipping shared template scripts).
@@ -214,6 +208,22 @@ impl EngineScanner for MajiroScanner {
             for events in per_script_segments {
                 emit_mjo_dialogue(&events, enc, &mut counter);
             }
+        }
+
+        if has_evb_txt {
+            let mut res = ScanResult::from_counter(
+                game_dir,
+                self.id(),
+                self.display_name(),
+                ScanStatus::Supported,
+                evb_txt_files,
+                0,
+                &evb_txt_counter,
+                opts,
+                evb_notes,
+            );
+            crate::apply_base_jp_companion(&mut res, &counter, "base .mjo archives");
+            return Ok(res);
         }
 
         let status = if counter.total_chars_no_punct > 0 {

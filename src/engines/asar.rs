@@ -113,7 +113,14 @@ impl EngineScanner for AsarScanner {
             }
         }
 
-        if counter.total_chars_no_punct == 0 {
+        let mut base_jp_counter = TextCounter::new();
+        let used_loose_app = counter.total_chars_no_punct > 0;
+        let target_counter = if used_loose_app {
+            &mut base_jp_counter
+        } else {
+            &mut counter
+        };
+
         for asar_path in &asars {
             let Ok(mut f) = File::open(asar_path) else {
                 continue;
@@ -121,8 +128,10 @@ impl EngineScanner for AsarScanner {
             let archive = match read_asar_index(&mut f) {
                 Ok(a) => a,
                 Err(e) => {
-                    if let Some(name) = asar_path.file_name().and_then(|s| s.to_str()) {
-                        notes.push(format!("{name}: unreadable ASAR ({e})"));
+                    if !used_loose_app {
+                        if let Some(name) = asar_path.file_name().and_then(|s| s.to_str()) {
+                            notes.push(format!("{name}: unreadable ASAR ({e})"));
+                        }
                     }
                     continue;
                 }
@@ -150,13 +159,21 @@ impl EngineScanner for AsarScanner {
                         continue;
                     };
                     let text = decode_bytes(&bytes, EncodingHint::Auto);
-                    parse_ks_script(&text, &mut counter);
-                    files_scanned += 1;
+                    parse_ks_script(&text, target_counter);
+                    if !used_loose_app {
+                        files_scanned += 1;
+                    }
                     ks_hits += 1;
                 }
-                notes.push(format!(
-                    "{rel_asar}: scanned {ks_hits} .ks scenario scripts in memory"
-                ));
+                if !used_loose_app {
+                    notes.push(format!(
+                        "{rel_asar}: scanned {ks_hits} .ks scenario scripts in memory"
+                    ));
+                }
+                continue;
+            }
+
+            if used_loose_app {
                 continue;
             }
 
@@ -175,13 +192,13 @@ impl EngineScanner for AsarScanner {
                 };
                 let text = decode_bytes(&bytes, EncodingHint::Auto);
                 let lower = entry.path.to_ascii_lowercase();
-                let before = counter.line_count;
+                let before = target_counter.line_count;
                 let matched = if lower.ends_with(".json") {
-                    parse_json_script(&text, &mut counter)
+                    parse_json_script(&text, target_counter)
                 } else {
-                    parse_txt_script(Path::new(&entry.path), &text, &mut counter)
+                    parse_txt_script(Path::new(&entry.path), &text, target_counter)
                 };
-                if matched && counter.line_count > before {
+                if matched && target_counter.line_count > before {
                     files_scanned += 1;
                     doc_hits += 1;
                 }
@@ -197,7 +214,6 @@ impl EngineScanner for AsarScanner {
                 ));
             }
         }
-        }
 
         let display_name = if has_ks {
             "TyranoScript / Electron (ASAR)"
@@ -211,7 +227,7 @@ impl EngineScanner for AsarScanner {
             ScanStatus::Unknown
         };
 
-        Ok(ScanResult::from_counter(
+        let mut res = ScanResult::from_counter(
             game_dir,
             self.id(),
             display_name,
@@ -221,7 +237,11 @@ impl EngineScanner for AsarScanner {
             &counter,
             opts,
             notes,
-        ))
+        );
+        if used_loose_app {
+            crate::apply_base_jp_companion(&mut res, &base_jp_counter, "app.asar");
+        }
+        Ok(res)
     }
 }
 
