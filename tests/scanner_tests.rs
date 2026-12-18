@@ -5498,4 +5498,207 @@ mod v015_patch_overlay_tests {
         assert!(atlas.is_slot_punct(0x984C)); // 4x20 punctuation
         assert!(atlas.is_slot_punct(0x99AF)); // 0x0 blank space
     }
+
+    #[test]
+    fn test_circus_multiline_at_control_tag_stripping() {
+        use vn_wordcount::engines::circus::clean_circus_text;
+
+        assert_eq!(
+            clean_circus_text("「@t34@d1@t75@d2你好，今天天气真好。」"),
+            "「你好，今天天气真好。」"
+        );
+        assert_eq!(
+            clean_circus_text("@t35@d1@t@t89@d2「初次见面，请多关照。」"),
+            "「初次见面，请多关照。」"
+        );
+        assert_eq!(
+            clean_circus_text("「@b1@t21@w1@bt1@by2@se01@muf001@cmd1测试对话」"),
+            "「测试对话」"
+        );
+        assert_eq!(
+            clean_circus_text("@t13@hy「稍微休息一下吧。」"),
+            "「稍微休息一下吧。」"
+        );
+        assert_eq!(
+            clean_circus_text("@l「本当に？」"),
+            "「本当に？」"
+        );
+        // Must NOT swallow trailing English words immediately following a numeric tag
+        assert_eq!(
+            clean_circus_text("「@t26@d1bug？这是什么意思？」"),
+            "「bug？这是什么意思？」"
+        );
+        assert_eq!(
+            clean_circus_text("「@b1@t35@w1Aqua 真是美丽的名字。」"),
+            "「Aqua 真是美丽的名字。」"
+        );
+        // Must NOT strip email addresses or long @mentions
+        assert_eq!(
+            clean_circus_text("「联系 user@example.com 即可。」"),
+            "「联系 user@example.com 即可。」"
+        );
+    }
+
+    #[test]
+    fn test_majiro_cross_archive_near_duplicate_mjo_dedup() {
+        let make_mjo_unencrypted = |lines: &[&str], pad_bytes: usize| -> Vec<u8> {
+            let mut code = Vec::new();
+            for line in lines {
+                let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode(line);
+                let slen = (sjis.len() + 1) as u16;
+                code.extend_from_slice(&0x0840u16.to_le_bytes());
+                code.extend_from_slice(&slen.to_le_bytes());
+                code.extend_from_slice(&sjis);
+                code.push(0);
+                // Line-break / pause marker (`0x0842` with `p`)
+                code.extend_from_slice(&0x0842u16.to_le_bytes());
+                code.extend_from_slice(&2u16.to_le_bytes());
+                code.extend_from_slice(b"p\0");
+            }
+            code.resize(code.len() + pad_bytes, 0x00);
+
+            let mut mjo = Vec::new();
+            mjo.extend_from_slice(b"MajiroObjV1.000\0");
+            mjo.extend_from_slice(&0u32.to_le_bytes()); // main offset
+            mjo.extend_from_slice(&0u32.to_le_bytes()); // line count
+            mjo.extend_from_slice(&0u32.to_le_bytes()); // entry count = 0
+            mjo.extend_from_slice(&(code.len() as u32).to_le_bytes());
+            mjo.extend_from_slice(&code);
+            mjo
+        };
+
+        let make_arc_v3 = |files: &[(&str, Vec<u8>)]| -> Vec<u8> {
+            let count = files.len() as u32;
+            let names_off = 28u32 + count * 16;
+            let mut names_blob = Vec::new();
+            for (name, _) in files {
+                names_blob.extend_from_slice(name.as_bytes());
+                names_blob.push(0);
+            }
+            let data_off = names_off + names_blob.len() as u32;
+            let mut table = Vec::new();
+            let mut payload = Vec::new();
+            let mut cur_off = data_off;
+            for (i, (_, blob)) in files.iter().enumerate() {
+                table.extend_from_slice(&(i as u64).to_le_bytes()); // dummy hash
+                table.extend_from_slice(&cur_off.to_le_bytes());
+                table.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+                payload.extend_from_slice(blob);
+                cur_off += blob.len() as u32;
+            }
+            let mut arc = Vec::new();
+            arc.extend_from_slice(b"MajiroArcV3.000\0");
+            arc.extend_from_slice(&count.to_le_bytes());
+            arc.extend_from_slice(&names_off.to_le_bytes());
+            arc.extend_from_slice(&data_off.to_le_bytes());
+            arc.extend_from_slice(&table);
+            arc.extend_from_slice(&names_blob);
+            arc.extend_from_slice(&payload);
+            arc
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let ep1 = tmp.path().join("ep1");
+        let ep2 = tmp.path().join("ep2");
+        std::fs::create_dir_all(&ep1).unwrap();
+        std::fs::create_dir_all(&ep2).unwrap();
+
+        // `shared.mjo`: ep1 has a shorter stub (2 lines), ep2 has the full recompiled version (3 lines, 2 shared)
+        // -> near-duplicate (>=50% overlap): should keep ONLY the 3-line version (not 2+3=5 lines)!
+        // `chapter01.mjo`: completely different story text in ep1 vs ep2 -> BOTH must be kept!
+        let arc1 = make_arc_v3(&[
+            (
+                "shared.mjo",
+                make_mjo_unencrypted(
+                    &["「朝の光が窓から差し込んでいる。」", "「今日はいい天気になりそうだ。」"],
+                    0,
+                ),
+            ),
+            (
+                "chapter01.mjo",
+                make_mjo_unencrypted(&["「第一話の静かな始まりだった。」"], 0),
+            ),
+        ]);
+        let arc2 = make_arc_v3(&[
+            (
+                "shared.mjo",
+                make_mjo_unencrypted(
+                    &[
+                        "「朝の光が窓から差し込んでいる。」",
+                        "「今日はいい天気になりそうだ。」",
+                        "「少しだけ散歩に出かけよう。」",
+                    ],
+                    16, // different raw byte size & hash!
+                ),
+            ),
+            (
+                "chapter01.mjo",
+                make_mjo_unencrypted(&["「第二話では全く別の出来事が起きた。」"], 0),
+            ),
+        ]);
+        std::fs::write(ep1.join("scenario.arc"), arc1).unwrap();
+        std::fs::write(ep2.join("scenario.arc"), arc2).unwrap();
+
+        let res =
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+        assert_eq!(res.engine_id, "majiro");
+        assert_eq!(res.status, ScanStatus::Supported);
+        assert_eq!(res.line_count, 5); // 3 from richer shared.mjo + 1 from ep1/chapter01 + 1 from ep2/chapter01
+        assert!(res
+            .notes
+            .iter()
+            .any(|n| n.contains("Deduplicated 1 near-identical cross-archive")));
+    }
+
+    #[test]
+    fn test_fvp_untranslated_sjis_in_gbk_filter() {
+        use vn_wordcount::engines::fvp::is_untranslated_sjis_in_gbk;
+
+        // Untranslated Shift-JIS scene/UI strings inside a GBK corpus -> must be detected
+        let (sjis_room, _, _) = encoding_rs::SHIFT_JIS.encode("つかさの部屋");
+        let (sjis_tower, _, _) = encoding_rs::SHIFT_JIS.encode("異界２・時計塔の広場");
+        let (sjis_kanji, _, _) = encoding_rs::SHIFT_JIS.encode("管理人室");
+        let (sjis_debug, _, _) = encoding_rs::SHIFT_JIS.encode("メッセージ速度:");
+        let (sjis_route, _, _) = encoding_rs::SHIFT_JIS.encode("テストルートを選んでください");
+        assert!(is_untranslated_sjis_in_gbk(&sjis_room));
+        assert!(is_untranslated_sjis_in_gbk(&sjis_tower));
+        assert!(is_untranslated_sjis_in_gbk(&sjis_kanji));
+        assert!(is_untranslated_sjis_in_gbk(&sjis_debug));
+        assert!(is_untranslated_sjis_in_gbk(&sjis_route));
+
+        // Normal GBK Chinese dialogue -> must NEVER be flagged
+        let (gbk_line1, _, _) = encoding_rs::GB18030.encode("「今天天气真好，我们一起去散步吧。」");
+        let (gbk_line2, _, _) = encoding_rs::GB18030.encode("「真的吗？那太好了！」");
+        assert!(!is_untranslated_sjis_in_gbk(&gbk_line1));
+        assert!(!is_untranslated_sjis_in_gbk(&gbk_line2));
+
+        // End-to-end synthetic FVP `.hcb` test with GBK dialogue + untranslated Shift-JIS label + asset path
+        let (sjis_asset, _, _) = encoding_rs::SHIFT_JIS.encode("graph_bs/CHR_真紅");
+        let mut code = Vec::new();
+        for payload in [&sjis_room[..], &sjis_asset[..], &gbk_line1[..], &gbk_line2[..]] {
+            code.push(0x0E);
+            code.push((payload.len() + 1) as u8);
+            code.extend_from_slice(payload);
+            code.push(0);
+            code.push(0x02);
+            code.extend_from_slice(&0x0000_1000u32.to_le_bytes());
+        }
+        let sys_off = (4 + code.len()) as u32;
+        let mut hcb = Vec::new();
+        hcb.extend_from_slice(&sys_off.to_le_bytes());
+        hcb.extend_from_slice(&code);
+        // Minimal syscall table at sys_off
+        hcb.extend_from_slice(&[0u8; 10]); // entry + globals + screen
+        hcb.push(1);
+        hcb.push(0); // empty title
+        hcb.extend_from_slice(&0u16.to_le_bytes()); // 0 syscalls
+
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("test.hcb"), hcb).unwrap();
+        let res =
+            scan_game_dir_with_options(tmp.path(), &ScanOptions { sample_count: 5 }).unwrap();
+        assert_eq!(res.engine_id, "fvp");
+        assert_eq!(res.detected_language, DetectedLanguage::Chinese);
+        assert_eq!(res.line_count, 2); // Shift-JIS scene label skipped, both GBK dialogue lines counted!
+    }
 }

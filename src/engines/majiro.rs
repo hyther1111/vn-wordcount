@@ -120,10 +120,13 @@ impl EngineScanner for MajiroScanner {
             Vec::new()
         };
 
-        // Deduplicate byte-identical `.mjo` scripts shared across anthology subfolders
-        // (e.g., Narcissu 10th Anniversary episodes shipping shared template scripts).
+        // Deduplicate byte-identical and near-identical `.mjo` scripts shared across
+        // multi-episode anthologies or base + update archives.
         let mut seen_mjo_fingerprints: HashSet<(String, usize, u64)> = HashSet::new();
-        let mut per_script_segments: Vec<Vec<MjoEvent>> = Vec::new();
+        let mut per_script_entries: Vec<(Vec<MjoEvent>, HashSet<u64>)> = Vec::new();
+        let mut scripts_by_name: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut near_dup_skipped = 0usize;
         let mut sample_slices: Vec<Vec<u8>> = Vec::new();
 
         for arc_path in find_arc_files(game_dir) {
@@ -160,11 +163,8 @@ impl EngineScanner for MajiroScanner {
                     continue;
                 }
 
-                let fp = (
-                    entry.name.to_ascii_lowercase(),
-                    raw.len(),
-                    fnv1a_bytes(&raw),
-                );
+                let name_lower = entry.name.to_ascii_lowercase();
+                let fp = (name_lower.clone(), raw.len(), fnv1a_bytes(&raw));
                 if !seen_mjo_fingerprints.insert(fp) {
                     continue;
                 }
@@ -174,14 +174,47 @@ impl EngineScanner for MajiroScanner {
                 };
                 let events = extract_mjo_events(&bytecode);
                 if !events.is_empty() {
+                    let mut text_hashes: HashSet<u64> = HashSet::new();
                     for ev in &events {
                         if let MjoEvent::Text(bytes) = ev {
+                            if !bytes.is_empty() {
+                                text_hashes.insert(fnv1a_bytes(bytes));
+                            }
                             if sample_slices.len() < 512 && bytes.iter().any(|&b| b >= 0x80) {
                                 sample_slices.push(bytes.clone());
                             }
                         }
                     }
-                    per_script_segments.push(events);
+
+                    // If another archive already supplied a `.mjo` with the same filename whose
+                    // extracted text segments overlap >= 50% (e.g., recompiled anthology copy or
+                    // stub), keep the richer version rather than counting the script twice.
+                    let mut merged_near_dup = false;
+                    if let Some(existing_indices) = scripts_by_name.get(&name_lower) {
+                        for &idx in existing_indices {
+                            let existing_hashes = &per_script_entries[idx].1;
+                            let min_len = text_hashes.len().min(existing_hashes.len());
+                            if min_len > 0 {
+                                let shared = text_hashes.intersection(existing_hashes).count();
+                                if shared * 2 >= min_len {
+                                    if text_hashes.len() > existing_hashes.len() {
+                                        per_script_entries[idx] = (events.clone(), text_hashes.clone());
+                                    }
+                                    near_dup_skipped += 1;
+                                    merged_near_dup = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if merged_near_dup {
+                        continue;
+                    }
+
+                    let new_idx = per_script_entries.len();
+                    per_script_entries.push((events, text_hashes));
+                    scripts_by_name.entry(name_lower).or_default().push(new_idx);
                 }
                 files_scanned += 1;
                 arc_hits += 1;
@@ -197,7 +230,13 @@ impl EngineScanner for MajiroScanner {
             }
         }
 
-        if !per_script_segments.is_empty() {
+        if near_dup_skipped > 0 {
+            notes.push(format!(
+                "Deduplicated {near_dup_skipped} near-identical cross-archive .mjo script(s)"
+            ));
+        }
+
+        if !per_script_entries.is_empty() {
             let refs: Vec<&[u8]> = sample_slices.iter().map(|v| v.as_slice()).collect();
             let enc = detect_legacy_encoding_for_corpus(&refs);
             notes.push(format!(
@@ -205,7 +244,7 @@ impl EngineScanner for MajiroScanner {
                 enc.name()
             ));
 
-            for events in per_script_segments {
+            for (events, _) in per_script_entries {
                 emit_mjo_dialogue(&events, enc, &mut counter);
             }
         }

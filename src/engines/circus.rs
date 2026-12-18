@@ -668,33 +668,78 @@ fn try_unshift_circus_cjk(raw: &[u8]) -> Option<Vec<u8>> {
     Some(unshifted)
 }
 
-/// Strip CIRCUS inline formatting codes (`@<char>`, `$n`, `$r`, etc.) and clean whitespace.
+/// Strip CIRCUS inline formatting codes (`@t105`, `@d1`, `@bt1`, `@se01`, `@l`, `$n`, `$r`, etc.)
+/// and clean whitespace.
 pub fn clean_circus_text(decoded: &str) -> String {
     let mut out = String::with_capacity(decoded.len());
     let chars: Vec<char> = decoded.chars().collect();
     let mut i = 0usize;
+    let mut prev_was_tag = false;
 
     while i < chars.len() {
         let c = chars[i];
-        // CIRCUS inline control commands: `$n` (newline), `@x` (color/ruby/pause)
+        // CIRCUS inline control commands: `$n` (newline), `$f` (font/wait), etc.
         if c == '$' && i + 1 < chars.len() && chars[i + 1].is_ascii_alphabetic() {
             if chars[i + 1] == 'n' || chars[i + 1] == 'N' {
                 out.push(' ');
             }
             i += 2;
+            prev_was_tag = true;
             continue;
         }
-        if c == '@' && i + 1 < chars.len() && chars[i + 1].is_ascii_alphanumeric() {
-            i += 2;
-            continue;
+        // CIRCUS MES inline tags: `@t105`, `@d1`, `@b1`, `@w1`, `@bt1`, `@by1`, `@se01`, `@muf001`,
+        // `@cmd1`, `@t`, `@hy`, `@l`, `@s`, `@0`, etc. Avoid stripping email-like `foo@bar`.
+        if c == '@'
+            && (i == 0 || prev_was_tag || !chars[i - 1].is_ascii_alphanumeric())
+            && i + 1 < chars.len()
+        {
+            let mut j = i + 1;
+            let mut alpha_len = 0usize;
+            while j < chars.len() && chars[j].is_ascii_alphabetic() && alpha_len < 4 {
+                j += 1;
+                alpha_len += 1;
+            }
+            if (1..=3).contains(&alpha_len) {
+                let mut digit_len = 0usize;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    j += 1;
+                    digit_len += 1;
+                }
+                if digit_len >= 1 {
+                    // `@<1..=3 letters><digits>` — stops before trailing words like `@d1bug` or `@w1Aqua`
+                    i = j;
+                    prev_was_tag = true;
+                    continue;
+                }
+                // Bare `@<1..=2 lowercase letters>` not followed by another ASCII letter
+                if alpha_len <= 2
+                    && chars[i + 1..i + 1 + alpha_len]
+                        .iter()
+                        .all(|ch| ch.is_ascii_lowercase())
+                    && (j >= chars.len() || !chars[j].is_ascii_alphabetic())
+                {
+                    i = j;
+                    prev_was_tag = true;
+                    continue;
+                }
+            } else if alpha_len == 0 && chars[i + 1].is_ascii_digit() {
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                i = j;
+                prev_was_tag = true;
+                continue;
+            }
         }
         if c == '\\' && i + 1 < chars.len() && chars[i + 1] == 'n' {
             out.push(' ');
             i += 2;
+            prev_was_tag = false;
             continue;
         }
         out.push(c);
         i += 1;
+        prev_was_tag = false;
     }
 
     let cleaned = clean_dialogue_line(&out);

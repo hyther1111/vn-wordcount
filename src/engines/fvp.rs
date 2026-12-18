@@ -97,8 +97,12 @@ fn scan_fvp_hcb_bytes(bytes: &[u8]) -> Result<(TextCounter, usize, &'static str)
     let enc = detect_legacy_encoding_for_corpus(&sample_refs);
 
     let mut counter = TextCounter::new();
+    let is_gbk = std::ptr::eq(enc, encoding_rs::GB18030);
     for raw in &raw_strings {
         if !raw.iter().any(|&b| b >= 0x80) {
+            continue;
+        }
+        if is_gbk && is_untranslated_sjis_in_gbk(raw) {
             continue;
         }
         let (decoded, _, _) = enc.decode(raw);
@@ -108,6 +112,74 @@ fn scan_fvp_hcb_bytes(bytes: &[u8]) -> Result<(TextCounter, usize, &'static str)
         }
     }
     Ok((counter, syscalls.len(), enc.name()))
+}
+
+/// Detect untranslated Shift-JIS scene labels / sprite names / debug strings left inside a
+/// GBK/GB18030-patched FVP `.hcb` script. In GBK, lead bytes `0x81..=0x9F` hold only rare
+/// Extension-A glyphs (zero standard GB2312 Simplified Chinese Hanzi live there), whereas Shift-JIS
+/// punctuation (`0x81`), kana (`0x82`/`0x83`), and all JIS Level-1 Kanji (`0x88..=0x9F`) fall
+/// inside `0x81..=0x9F`.
+pub fn is_untranslated_sjis_in_gbk(raw: &[u8]) -> bool {
+    let mut i = 0usize;
+    let mut sjis_kana = 0usize;
+    let mut sjis_ext = 0usize;
+    let mut sjis_2b = 0usize;
+
+    while i < raw.len() {
+        let b = raw[i];
+        if b < 0x80 {
+            i += 1;
+        } else if (0x81..=0x9F).contains(&b) || (0xE0..=0xFC).contains(&b) {
+            if i + 1 >= raw.len() {
+                return false;
+            }
+            let b2 = raw[i + 1];
+            if !((0x40..=0x7E).contains(&b2) || (0x80..=0xFC).contains(&b2)) {
+                return false;
+            }
+            sjis_2b += 1;
+            if (0x81..=0x9F).contains(&b) {
+                sjis_ext += 1;
+            }
+            if (b == 0x82 && (0x9F..=0xF1).contains(&b2))
+                || (b == 0x83 && (0x40..=0x96).contains(&b2))
+            {
+                sjis_kana += 1;
+            }
+            i += 2;
+        } else {
+            return false;
+        }
+    }
+
+    if sjis_2b < 2 {
+        return false;
+    }
+
+    let looks_sjis = (sjis_kana >= 2 && sjis_kana * 3 >= sjis_2b)
+        || (sjis_ext >= 3 && sjis_ext * 4 >= sjis_2b * 3);
+    if !looks_sjis {
+        return false;
+    }
+
+    // Confirm zero standard GB2312 Hanzi (`0xB0..=0xF7`, `0xA1..=0xFE`) when parsed as GBK.
+    let mut j = 0usize;
+    while j < raw.len() {
+        let b = raw[j];
+        if b < 0x80 {
+            j += 1;
+        } else if (0x81..=0xFE).contains(&b) && j + 1 < raw.len() {
+            let b2 = raw[j + 1];
+            if (0xB0..=0xF7).contains(&b) && (0xA1..=0xFE).contains(&b2) {
+                return false;
+            }
+            j += 2;
+        } else {
+            j += 1;
+        }
+    }
+
+    true
 }
 
 fn find_primary_hcb(game_dir: &Path) -> Option<PathBuf> {
@@ -266,6 +338,7 @@ pub fn parse_fvp_hcb_strings(data: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<String>),
             || lower.contains("load")
             || lower.contains("debug")
             || lower.contains("log")
+            || lower.contains("inttotext")
         {
             non_dialogue_syscalls.insert(idx as u16);
         }
@@ -396,6 +469,10 @@ fn is_fvp_dialogue(cleaned: &str) -> bool {
         )
     });
     if !has_punct {
+        // Reject asset/sprite/variable identifiers like `graph_bs/CHR_...` or `_outfit_L`
+        if cleaned.contains('_') && !cleaned.contains(' ') && !cleaned.contains('　') {
+            return false;
+        }
         let len = cleaned.chars().count();
         if len <= 5 {
             return cleaned.chars().all(|c| {
