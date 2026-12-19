@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 const XP3_MAGIC: &[u8; 11] = b"XP3\r\n \n\x1a\x8bg\x01";
+const ZSTD_MAGIC: &[u8; 4] = &[0x28, 0xB5, 0x2F, 0xFD];
 
 pub struct KirikiriScanner;
 
@@ -47,7 +48,11 @@ impl EngineScanner for KirikiriScanner {
     }
 
     fn detect(&self, game_dir: &Path) -> Option<EngineConfidence> {
-        // Top-level .xp3 files are an exact match
+        // Top-level .xp3 files are normally an exact match, unless the directory is clearly
+        // an Artemis Engine title (`*.pfs`) carrying `.xp3` fan-translation/image sidecars
+        // without core Kirikiri script archives (`data.xp3`/`scn.xp3`/`scenario.xp3`) or `.ks`.
+        let mut has_any_xp3 = false;
+        let mut has_core_krkr_xp3 = false;
         if let Ok(rd) = std::fs::read_dir(game_dir) {
             for e in rd.flatten() {
                 let p = e.path();
@@ -57,28 +62,54 @@ impl EngineScanner for KirikiriScanner {
                         .is_some_and(|s| s.eq_ignore_ascii_case("xp3"))
                 {
                     if has_xp3_magic(&p) {
-                        return Some(EngineConfidence::Exact);
+                        has_any_xp3 = true;
+                        let lower = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if matches!(lower.as_str(), "data.xp3" | "scn.xp3" | "scenario.xp3") {
+                            has_core_krkr_xp3 = true;
+                        }
                     }
                 }
             }
         }
 
         // Loose .ks files (e.g. unpacked KAG or TyranoScript data/scenario/*.ks)
-        for entry in WalkDir::new(game_dir)
-            .max_depth(3)
-            .into_iter()
-            .filter_entry(|e| e.depth() == 0 || !is_ignored_dir_name(e.path()))
-            .flatten()
-        {
-            if entry.file_type().is_file()
-                && entry
-                    .path()
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case("ks"))
+        let mut has_loose_ks = false;
+        if !has_core_krkr_xp3 {
+            for entry in WalkDir::new(game_dir)
+                .max_depth(3)
+                .into_iter()
+                .filter_entry(|e| e.depth() == 0 || !is_ignored_dir_name(e.path()))
+                .flatten()
             {
-                return Some(EngineConfidence::High);
+                if entry.file_type().is_file()
+                    && entry
+                        .path()
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case("ks"))
+                {
+                    has_loose_ks = true;
+                    break;
+                }
             }
+        }
+
+        if has_any_xp3 {
+            if !has_core_krkr_xp3
+                && !has_loose_ks
+                && crate::engines::artemis::has_pfs_archives(game_dir)
+            {
+                return Some(EngineConfidence::Medium);
+            }
+            return Some(EngineConfidence::Exact);
+        }
+
+        if has_loose_ks {
+            return Some(EngineConfidence::High);
         }
 
         None
@@ -377,7 +408,7 @@ impl EngineScanner for KirikiriScanner {
     }
 }
 
-fn has_xp3_magic(path: &Path) -> bool {
+pub(crate) fn has_xp3_magic(path: &Path) -> bool {
     let Ok(mut f) = File::open(path) else {
         return false;
     };
@@ -416,7 +447,7 @@ fn xp3_priority(path: &Path) -> i32 {
     5
 }
 
-fn is_media_only_xp3_name(name_lower: &str) -> bool {
+pub(crate) fn is_media_only_xp3_name(name_lower: &str) -> bool {
     name_lower.starts_with("voice")
         || name_lower.starts_with("bgm")
         || name_lower.starts_with("video")
@@ -572,11 +603,9 @@ pub fn read_xp3_index_from_reader<R: Read + Seek>(
         if reader.read_exact(&mut comp).is_err() {
             return Ok(Xp3IndexResult::EncryptedIndex);
         }
-        let mut dec = ZlibDecoder::new(Cursor::new(&comp));
-        let mut out = Vec::with_capacity(uncomp_size.min(32 * 1024 * 1024) as usize);
-        if dec.read_to_end(&mut out).is_err() {
+        let Ok(out) = decompress_xp3_payload(&comp, uncomp_size.clamp(64 * 1024, 256 * 1024 * 1024) as usize) else {
             return Ok(Xp3IndexResult::EncryptedIndex);
-        }
+        };
         out
     } else if idx_flag == 0 {
         let raw_size = reader.read_u64::<LittleEndian>()?;
@@ -1020,12 +1049,36 @@ pub fn read_xp3_entry_bytes<R: Read + Seek>(
         let mut raw = vec![0u8; seg.packed_size as usize];
         reader.read_exact(&mut raw)?;
         if seg.compressed {
-            let mut dec = ZlibDecoder::new(Cursor::new(&raw));
-            dec.read_to_end(&mut out)
-                .map_err(|e| ScanError::Parse(format!("zlib segment error: {e}")))?;
+            let max_seg = seg.orig_size.clamp(64 * 1024, 64 * 1024 * 1024) as usize;
+            let decompressed = decompress_xp3_payload(&raw, max_seg)?;
+            out.extend_from_slice(&decompressed);
         } else {
             out.extend_from_slice(&raw);
         }
+    }
+    Ok(out)
+}
+
+/// Decompress a standard XP3 compressed block (either RFC 1950 zlib or RFC 8878 Zstandard).
+fn decompress_xp3_payload(comp: &[u8], max_out: usize) -> Result<Vec<u8>, ScanError> {
+    let mut out = Vec::new();
+    let limit = (max_out as u64).saturating_add(1);
+    if comp.starts_with(ZSTD_MAGIC) {
+        let mut dec = ruzstd::decoding::StreamingDecoder::new(Cursor::new(comp))
+            .map_err(|e| ScanError::Parse(format!("zstd init error: {e}")))?;
+        dec.by_ref()
+            .take(limit)
+            .read_to_end(&mut out)
+            .map_err(|e| ScanError::Parse(format!("zstd segment error: {e}")))?;
+    } else {
+        let mut dec = ZlibDecoder::new(Cursor::new(comp));
+        dec.by_ref()
+            .take(limit)
+            .read_to_end(&mut out)
+            .map_err(|e| ScanError::Parse(format!("zlib segment error: {e}")))?;
+    }
+    if out.len() > max_out {
+        return Err(ScanError::Parse("XP3 decompressed payload exceeded size limit".into()));
     }
     Ok(out)
 }
@@ -1231,18 +1284,22 @@ pub fn strip_ks_tags(line: &str) -> String {
                     .unwrap_or("")
                     .to_ascii_lowercase();
 
-                if tag_name == "r" || tag_name == "br" {
+                if tag_name == "r" || tag_name == "br" || tag_name == "rt2" {
                     if !out.is_empty() && !out.ends_with(' ') {
                         out.push(' ');
                     }
-                } else if tag_name == "ruby" {
-                    // Some macros encode `[ruby text="ふり" base="漢字"]` or `[ruby text="ふり" char="漢"]`
-                    if let Some(base) = extract_tag_attr(tag_trimmed, "base")
+                } else if tag_name == "ruby" || tag_name == "ルビ" {
+                    // Some macros encode `[ruby text="ふり" base="漢字"]`, `[ruby text="ふり" char="漢"]`,
+                    // or Artemis `[ルビ rb="漢字/ふり"]` / `[ruby rb="漢字/ふり"]`.
+                    if let Some(rb) = extract_tag_attr(tag_trimmed, "rb") {
+                        let base = rb.split('/').next().unwrap_or(&rb);
+                        out.push_str(base);
+                    } else if let Some(base) = extract_tag_attr(tag_trimmed, "base")
                         .or_else(|| extract_tag_attr(tag_trimmed, "char"))
                     {
                         out.push_str(&base);
                     }
-                } else if tag_name == "ch" {
+                } else if tag_name == "ch" || tag_name == "小文字" {
                     if let Some(txt) = extract_tag_attr(tag_trimmed, "text") {
                         out.push_str(&txt);
                     }
@@ -1260,20 +1317,37 @@ pub fn strip_ks_tags(line: &str) -> String {
 
 fn extract_tag_attr(tag_body: &str, attr_name: &str) -> Option<String> {
     let lower = tag_body.to_ascii_lowercase();
-    let needle = format!("{attr_name}=");
-    let pos = lower.find(&needle)?;
-    let rest = &tag_body[pos + needle.len()..];
-    let rest = rest.trim_start();
-    if let Some(stripped) = rest.strip_prefix('"') {
-        let end = stripped.find('"')?;
-        Some(stripped[..end].to_owned())
-    } else if let Some(stripped) = rest.strip_prefix('\'') {
-        let end = stripped.find('\'')?;
-        Some(stripped[..end].to_owned())
-    } else {
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        Some(rest[..end].to_owned())
+    let needle = attr_name.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let nb = needle.as_bytes();
+    let mut search_from = 0usize;
+
+    while let Some(rel) = lower[search_from..].find(&needle) {
+        let pos = search_from + rel;
+        let prev_ok = pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+        let mut j = pos + nb.len();
+        let next_ok = j < bytes.len() && !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');
+        if prev_ok && next_ok {
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                let rest = tag_body[j + 1..].trim_start();
+                if let Some(stripped) = rest.strip_prefix('"') {
+                    let end = stripped.find('"')?;
+                    return Some(stripped[..end].to_owned());
+                } else if let Some(stripped) = rest.strip_prefix('\'') {
+                    let end = stripped.find('\'')?;
+                    return Some(stripped[..end].to_owned());
+                } else {
+                    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                    return Some(rest[..end].to_owned());
+                }
+            }
+        }
+        search_from = pos + nb.len();
     }
+    None
 }
 
 // ---------------------------------------------------------------------------

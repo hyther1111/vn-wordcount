@@ -92,37 +92,50 @@ pub fn primary_scanners() -> Vec<Box<dyn EngineScanner>> {
 }
 
 /// Detect and scan a resolved game directory using registered scanners,
-/// falling back to external plaintext patch detection and deferred engine fingerprinting.
+/// falling back across lower-priority matching primary engines if the highest-confidence
+/// engine finds no readable dialogue, then to external plaintext patches and deferred fingerprints.
 pub fn scan_resolved_dir(game_dir: &Path, opts: &ScanOptions) -> Result<ScanResult, ScanError> {
     let scanners = primary_scanners();
 
-    // Pick the primary scanner with highest confidence
-    let mut best: Option<(EngineConfidence, &dyn EngineScanner)> = None;
-    for s in &scanners {
+    // Collect all matching primary scanners ordered by confidence descending
+    // (preserving registration order on equal confidence).
+    let mut matches: Vec<(EngineConfidence, usize, &dyn EngineScanner)> = Vec::new();
+    for (idx, s) in scanners.iter().enumerate() {
         if let Some(conf) = s.detect(game_dir) {
-            if best.is_none_or(|(b_conf, _)| conf > b_conf) {
-                best = Some((conf, s.as_ref()));
-            }
+            matches.push((conf, idx, s.as_ref()));
         }
     }
+    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-    if let Some((_, scanner)) = best {
-        let res = scanner.scan(game_dir, opts)?;
+    if let Some((_, _, first_scanner)) = matches.first().copied() {
+        let res = first_scanner.scan(game_dir, opts)?;
+        if res.total_chars_no_punct > 0 {
+            return Ok(res);
+        }
+
+        // If the highest-confidence scanner found no readable dialogue (e.g. a non-Kirikiri game
+        // carrying `.xp3` fan-translation sidecars), try any other matching primary scanners.
+        for &(_, _, alt_scanner) in matches.iter().skip(1) {
+            if let Ok(alt_res) = alt_scanner.scan(game_dir, opts) {
+                if alt_res.total_chars_no_punct > 0 {
+                    return Ok(alt_res);
+                }
+            }
+        }
+
         // If the primary engine's archives are fully encrypted/unreadable, check if an
         // external plaintext Chinese patch exists outside the encrypted archives.
-        if res.total_chars_no_punct == 0 {
-            let patch = plain_patch::PlainPatchScanner;
-            if patch.detect(game_dir).is_some() {
-                if let Ok(mut patch_res) = patch.scan(game_dir, opts) {
-                    if patch_res.total_chars_no_punct >= 500 {
-                        patch_res.notes.push(format!(
-                            "Primary engine '{}' scripts were unavailable; counted external plaintext patch",
-                            res.engine_name
-                        ));
-                        patch_res.engine_name =
-                            format!("{} (Plaintext Patch)", res.engine_name);
-                        return Ok(patch_res);
-                    }
+        let patch = plain_patch::PlainPatchScanner;
+        if patch.detect(game_dir).is_some() {
+            if let Ok(mut patch_res) = patch.scan(game_dir, opts) {
+                if patch_res.total_chars_no_punct >= 500 {
+                    patch_res.notes.push(format!(
+                        "Primary engine '{}' scripts were unavailable; counted external plaintext patch",
+                        res.engine_name
+                    ));
+                    patch_res.engine_name =
+                        format!("{} (Plaintext Patch)", res.engine_name);
+                    return Ok(patch_res);
                 }
             }
         }

@@ -5943,4 +5943,285 @@ mod v015_patch_overlay_tests {
         assert_eq!(ext_res.cn_chars_no_punct, 10_000);
         assert!(ext_res.notes.iter().any(|n| n.contains("zh-Hant (primary): 10000 chars")));
     }
+
+    fn build_synthetic_pf8(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use sha1::{Digest, Sha1};
+
+        // Compute index size: u32 count + sum(4 + name_len + 12)
+        let index_size: usize = 4 + entries.iter().map(|(n, _)| 4 + n.len() + 12).sum::<usize>();
+        let data_start = 7 + index_size;
+
+        let mut index = Vec::with_capacity(index_size);
+        index.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        let mut cursor = data_start as u32;
+        for (name, data) in entries {
+            index.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            index.extend_from_slice(name.as_bytes());
+            index.extend_from_slice(&0u32.to_le_bytes());
+            index.extend_from_slice(&cursor.to_le_bytes());
+            index.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cursor += data.len() as u32;
+        }
+
+        let mut hasher = Sha1::new();
+        hasher.update(&index);
+        let key = hasher.finalize();
+
+        let mut pfs = Vec::with_capacity(cursor as usize);
+        pfs.extend_from_slice(b"pf8");
+        pfs.extend_from_slice(&(index.len() as u32).to_le_bytes());
+        pfs.extend_from_slice(&index);
+        for (_, data) in entries {
+            for (i, &b) in data.iter().enumerate() {
+                pfs.push(b ^ key[i % 20]);
+            }
+        }
+        pfs
+    }
+
+    /// Wrap bytes in a spec-compliant RFC 8878 Zstandard frame using a raw block.
+    fn wrap_zstd_raw_frame(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(9 + data.len());
+        out.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]); // ZSTD magic
+        out.push(0x00); // FHD: no checksum, no dict, streaming window
+        out.push(0x40); // Window_Descriptor (valid window)
+        // Single last raw block: bit 0 = Last_Block (1), bits 1..2 = Block_Type (0 = Raw), bits 3..23 = size
+        let header: u32 = 1u32 | ((data.len() as u32) << 3);
+        out.extend_from_slice(&header.to_le_bytes()[..3]);
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn build_synthetic_zstd_xp3(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut data_section = Vec::new();
+        let data_base: u64 = 19; // 11-byte magic + 8-byte index offset
+        let mut index_raw = Vec::new();
+
+        for (name, content) in entries {
+            let compressed = wrap_zstd_raw_frame(content);
+            let offset = data_base + data_section.len() as u64;
+            data_section.extend_from_slice(&compressed);
+
+            let utf16: Vec<u16> = name.encode_utf16().collect();
+            let mut info = Vec::new();
+            info.extend_from_slice(&0u32.to_le_bytes()); // flags = unencrypted
+            info.extend_from_slice(&(content.len() as u64).to_le_bytes()); // orig_size
+            info.extend_from_slice(&(compressed.len() as u64).to_le_bytes()); // packed_size
+            info.extend_from_slice(&(utf16.len() as u16).to_le_bytes());
+            for u in utf16 {
+                info.extend_from_slice(&u.to_le_bytes());
+            }
+
+            let mut segm = Vec::new();
+            segm.extend_from_slice(&1u32.to_le_bytes()); // compressed flag
+            segm.extend_from_slice(&offset.to_le_bytes());
+            segm.extend_from_slice(&(content.len() as u64).to_le_bytes());
+            segm.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+
+            let mut file_chunk = Vec::new();
+            file_chunk.extend_from_slice(b"info");
+            file_chunk.extend_from_slice(&(info.len() as u64).to_le_bytes());
+            file_chunk.extend_from_slice(&info);
+            file_chunk.extend_from_slice(b"segm");
+            file_chunk.extend_from_slice(&(segm.len() as u64).to_le_bytes());
+            file_chunk.extend_from_slice(&segm);
+
+            index_raw.extend_from_slice(b"File");
+            index_raw.extend_from_slice(&(file_chunk.len() as u64).to_le_bytes());
+            index_raw.extend_from_slice(&file_chunk);
+        }
+
+        let index_zstd = wrap_zstd_raw_frame(&index_raw);
+        let index_offset = data_base + data_section.len() as u64;
+
+        let mut xp3 = Vec::new();
+        xp3.extend_from_slice(b"XP3\r\n \n\x1a\x8bg\x01");
+        xp3.extend_from_slice(&index_offset.to_le_bytes());
+        xp3.extend_from_slice(&data_section);
+        xp3.push(1u8); // compressed index flag
+        xp3.extend_from_slice(&(index_zstd.len() as u64).to_le_bytes());
+        xp3.extend_from_slice(&(index_raw.len() as u64).to_le_bytes());
+        xp3.extend_from_slice(&index_zstd);
+        xp3
+    }
+
+    fn build_encrypted_xp3_stub() -> Vec<u8> {
+        let mut xp3 = Vec::new();
+        xp3.extend_from_slice(b"XP3\r\n \n\x1a\x8bg\x01");
+        xp3.extend_from_slice(&19u64.to_le_bytes()); // index_offset = 19
+        xp3.push(1u8); // compressed flag
+        xp3.extend_from_slice(&16u64.to_le_bytes());
+        xp3.extend_from_slice(&64u64.to_le_bytes());
+        xp3.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC]);
+        xp3
+    }
+
+    #[test]
+    fn test_artemis_with_encrypted_xp3_sidecars_resolves_to_artemis_and_sets_cn_patch_flag() {
+        let tmp = TempDir::new().unwrap();
+
+        // Base Artemis pf8 with multi-slot [lang ja]/[lang en]/[lang cn] (all Japanese placeholders)
+        let jp_script = concat!(
+            "// header comment\n",
+            "*top\n",
+            "[&autoinsert target=\"linehead\" command=\"[onlinehead]\"]\n",
+            "[lang ja]朝の光が窓から差し込んでいる。[rt2]\n",
+            "今日もいい一日になりそうだ。[/lang]\n",
+            "[lang en]朝の光が窓から差し込んでいる。[rt2]\n",
+            "今日もいい一日になりそうだ。[/lang]\n",
+            "[lang cn]朝の光が窓から差し込んでいる。[rt2]\n",
+            "今日もいい一日になりそうだ。[/lang]\n",
+            "[printlang]\n",
+            "[lang ja]「久しぶりだね、[ルビ rb = \"希々/のの\"]ちゃん！」[/lang]\n",
+            "[lang en]「久しぶりだね、[ルビ rb = \"希々/のの\"]ちゃん！」[/lang]\n",
+            "[lang cn]「久しぶりだね、[ルビ rb = \"希々/のの\"]ちゃん！」[/lang]\n",
+            "[printlang]\n",
+            "[lang ja][小文字 text = \"小さな声で囁いた。\"][/lang]\n",
+            "[lang en][小文字 text = \"小さな声で囁いた。\"][/lang]\n",
+            "[lang cn][小文字 text = \"小さな声で囁いた。\"][/lang]\n",
+            "[printlang]\n",
+        );
+
+        let pfs = build_synthetic_pf8(&[("scenario\\main\\s01.txt", jp_script.as_bytes())]);
+        let enc_xp3 = build_encrypted_xp3_stub();
+
+        std::fs::write(tmp.path().join("root.pfs"), &pfs).unwrap();
+        std::fs::write(tmp.path().join("images.xp3"), &enc_xp3).unwrap();
+        std::fs::write(tmp.path().join("game_chs.xp3"), &enc_xp3).unwrap();
+        std::fs::write(tmp.path().join("game_chs.dll"), b"stub").unwrap();
+        std::fs::write(tmp.path().join("game_chs.exe"), b"stub").unwrap();
+
+        let res = scan_game_dir_with_options(
+            tmp.path(),
+            &ScanOptions {
+                sample_count: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(res.engine_id, "artemis");
+        assert_eq!(res.status, ScanStatus::Supported);
+        assert_eq!(res.detected_language, DetectedLanguage::Japanese);
+        assert!(res.has_runtime_cn_patch);
+        // Must count 3 lines ONCE (never triple-counted across ja/en/cn placeholders!)
+        assert_eq!(res.line_count, 3);
+        assert!(res.samples.iter().any(|s| s.contains("希々ちゃん")));
+        assert!(res.samples.iter().any(|s| s.contains("小さな声で囁いた")));
+        assert!(res
+            .notes
+            .iter()
+            .any(|n| n.contains("game_chs.xp3") && n.contains("encrypted/unreadable XP3 patch sidecar")));
+        // Media-only images.xp3 must NOT clutter notes
+        assert!(!res.notes.iter().any(|n| n.contains("images.xp3")));
+    }
+
+    #[test]
+    fn test_artemis_with_readable_zstd_xp3_cn_patch_sidecars_and_multilang_blocks() {
+        let tmp = TempDir::new().unwrap();
+
+        let jp_base = concat!(
+            "[lang ja]朝の光が窓から差し込んでいる。[/lang]\n",
+            "[lang en]朝の光が窓から差し込んでいる。[/lang]\n",
+            "[lang cn]朝の光が窓から差し込んでいる。[/lang]\n",
+            "[printlang]\n",
+            "[lang ja]「おはようございます、先輩！」[/lang]\n",
+            "[lang en]「おはようございます、先輩！」[/lang]\n",
+            "[lang cn]「おはようございます、先輩！」[/lang]\n",
+            "[printlang]\n",
+        );
+        let sc_patch = concat!(
+            "[lang cn]清晨的阳光从窗外洒了进来。[/lang]\n",
+            "[lang en]清晨的阳光从窗外洒了进来。[/lang]\n",
+            "[lang ja]朝の光が窓から差し込んでいる。[/lang]\n",
+            "[printlang]\n",
+            "[lang cn]「早上好，前辈！」[/lang]\n",
+            "[lang en]「早上好，前辈！」[/lang]\n",
+            "[lang ja]「おはようございます、先輩！」[/lang]\n",
+            "[printlang]\n",
+        );
+        let tc_patch = concat!(
+            "[lang cn]清晨的陽光從窗外灑了進來。[/lang]\n",
+            "[lang en]清晨的陽光從窗外灑了進來。[/lang]\n",
+            "[lang ja]朝の光が窓から差し込んでいる。[/lang]\n",
+            "[printlang]\n",
+            "[lang cn]「早上好，前輩！」[/lang]\n",
+            "[lang en]「早上好，前輩！」[/lang]\n",
+            "[lang ja]「おはようございます、先輩！」[/lang]\n",
+            "[printlang]\n",
+        );
+
+        let pfs = build_synthetic_pf8(&[("scenario\\main\\s01.txt", jp_base.as_bytes())]);
+        let img_xp3 = build_synthetic_zstd_xp3(&[("_data/bg/bg01.png", b"\x89PNG\r\n\x1a\n")]);
+        let chs_xp3 = build_synthetic_zstd_xp3(&[("scenario/main/s01.txt", sc_patch.as_bytes())]);
+        let tw_xp3 = build_synthetic_zstd_xp3(&[("scenario/main/s01.txt", tc_patch.as_bytes())]);
+
+        std::fs::write(tmp.path().join("root.pfs"), &pfs).unwrap();
+        std::fs::write(tmp.path().join("images.xp3"), &img_xp3).unwrap();
+        std::fs::write(tmp.path().join("game_chs.xp3"), &chs_xp3).unwrap();
+        std::fs::write(tmp.path().join("game_chs_tw.xp3"), &tw_xp3).unwrap();
+        std::fs::write(tmp.path().join("game_chs.dll"), b"stub").unwrap();
+        std::fs::write(tmp.path().join("game_chs.exe"), b"stub").unwrap();
+
+        let res = scan_game_dir_with_options(
+            tmp.path(),
+            &ScanOptions {
+                sample_count: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(res.engine_id, "artemis");
+        assert_eq!(res.status, ScanStatus::Supported);
+        assert_eq!(res.detected_language, DetectedLanguage::Mixed);
+        assert!(!res.has_runtime_cn_patch);
+        // Must count exactly 2 SC lines (never doubled with TC or en/ja)
+        assert_eq!(res.line_count, 2);
+        assert!(res.cn_chars_no_punct > 0);
+        assert!(res.jp_chars_no_punct > 0);
+        assert_eq!(res.total_chars_no_punct, res.cn_chars_no_punct);
+        // Must prefer Simplified Chinese (`game_chs.xp3`) over Traditional (`game_chs_tw.xp3`)
+        assert!(res.samples.iter().any(|s| s.contains("阳光")));
+        assert!(!res.samples.iter().any(|s| s.contains("陽光")));
+        assert!(res
+            .notes
+            .iter()
+            .any(|n| n.contains("Original JP base (embedded [lang ja])")));
+    }
+
+    #[test]
+    fn test_genuine_kirikiri_normal_and_encrypted_unaffected_and_fallback_works() {
+        // 1. Genuine normal Kirikiri game (no root.pfs) -> Kirikiri Supported
+        let tmp_ok = TempDir::new().unwrap();
+        let ks = "「春の風が心地よいですね。」[p]\n「桜の季節になりましたね。」[p]\n";
+        let xp3_ok = build_synthetic_xp3(&[("scenario/first_scene.ks", ks.as_bytes())]);
+        std::fs::write(tmp_ok.path().join("data.xp3"), &xp3_ok).unwrap();
+
+        let res_ok = scan_game_dir_with_options(tmp_ok.path(), &ScanOptions::default()).unwrap();
+        assert_eq!(res_ok.engine_id, "kirikiri");
+        assert_eq!(res_ok.status, ScanStatus::Supported);
+        assert_eq!(res_ok.line_count, 2);
+
+        // 2. Genuine encrypted Kirikiri game (no root.pfs) -> Kirikiri EncryptedUnsupported
+        let tmp_enc = TempDir::new().unwrap();
+        let enc_xp3 = build_encrypted_xp3_stub();
+        std::fs::write(tmp_enc.path().join("data.xp3"), &enc_xp3).unwrap();
+
+        let res_enc = scan_game_dir_with_options(tmp_enc.path(), &ScanOptions::default()).unwrap();
+        assert_eq!(res_enc.engine_id, "kirikiri");
+        assert_eq!(res_enc.status, ScanStatus::EncryptedUnsupported);
+
+        // 3. Multi-candidate fallback: root.pfs + encrypted data.xp3 -> Kirikiri yields 0, falls back to Artemis
+        let tmp_fb = TempDir::new().unwrap();
+        let ast = r#"ast = { block_00000 = { text = { { "「フォールバックも完璧だね！」" } } } }"#;
+        let pfs = build_synthetic_pf8(&[("script/01.ast", ast.as_bytes())]);
+        std::fs::write(tmp_fb.path().join("root.pfs"), &pfs).unwrap();
+        std::fs::write(tmp_fb.path().join("data.xp3"), &enc_xp3).unwrap();
+
+        let res_fb = scan_game_dir_with_options(tmp_fb.path(), &ScanOptions::default()).unwrap();
+        assert_eq!(res_fb.engine_id, "artemis");
+        assert_eq!(res_fb.status, ScanStatus::Supported);
+        assert_eq!(res_fb.line_count, 1);
+    }
 }

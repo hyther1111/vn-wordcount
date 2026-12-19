@@ -411,8 +411,11 @@ fn is_runtime_cn_patch_indicator_filename(name: &str) -> bool {
         || (lower.ends_with("_patch.dll") && lower.len() > "_patch.dll".len())
         || (lower.ends_with("-chs.dat") && lower.len() > "-chs.dat".len())
         || (lower.ends_with("_chs.exe") && lower.len() > "_chs.exe".len())
+        || (lower.ends_with("_chs_tw.exe") && lower.len() > "_chs_tw.exe".len())
+        || (lower.ends_with("_cht.exe") && lower.len() > "_cht.exe".len())
         || (lower.ends_with("_cn.exe") && lower.len() > "_cn.exe".len())
         || (lower.ends_with("_chs.dll") && lower.len() > "_chs.dll".len())
+        || (lower.ends_with("_cht.dll") && lower.len() > "_cht.dll".len())
         || (lower.ends_with("_cn.dll") && lower.len() > "_cn.dll".len())
 }
 

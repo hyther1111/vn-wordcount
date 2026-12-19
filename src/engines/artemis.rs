@@ -1,7 +1,11 @@
 //! Pure-Rust Artemis Engine (`.pfs` `pf6`/`pf8` with standard SHA-1 XOR key + `.ast` Lua
 //! dialogue table extractor) scanner.
 
-use crate::count::{clean_dialogue_line, decode_bytes, EncodingHint, TextCounter};
+use crate::count::{clean_dialogue_line, decode_bytes, DetectedLanguage, EncodingHint, TextCounter};
+use crate::engines::kirikiri::{
+    has_xp3_magic, is_media_only_xp3_name, read_xp3_entry_bytes, read_xp3_index, strip_ks_tags,
+    Xp3Entry, Xp3IndexResult,
+};
 use crate::engines::EngineScanner;
 use crate::{is_ignored_dir_name, EngineConfidence, ScanError, ScanOptions, ScanResult, ScanStatus};
 use sha1::{Digest, Sha1};
@@ -62,6 +66,7 @@ impl EngineScanner for ArtemisScanner {
 
     fn scan(&self, game_dir: &Path, opts: &ScanOptions) -> Result<ScanResult, ScanError> {
         let pfs_files = find_pfs_archives(game_dir);
+        let xp3_files = find_xp3_patch_archives(game_dir);
         let mut notes = Vec::new();
 
         #[derive(Clone)]
@@ -71,13 +76,19 @@ impl EngineScanner for ArtemisScanner {
                 xor_key: Option<[u8; 20]>,
                 entry: PfsEntry,
             },
+            Xp3 {
+                archive_path: PathBuf,
+                entry: Xp3Entry,
+            },
             Loose(PathBuf),
         }
 
-        // Virtual path -> (source_id, AstSource); later patch archives (.pfs.001) and loose files
-        // override earlier base archives by exact path OR basename across distinct sources.
+        // Virtual path -> (source_id, AstSource); later patch archives (.pfs.001, readable .xp3
+        // patch sidecars, and loose files) override earlier base archives by exact path OR
+        // basename across distinct sources.
         let mut scripts: BTreeMap<String, (usize, AstSource)> = BTreeMap::new();
         let mut basename_to_vpath: HashMap<String, (usize, String)> = HashMap::new();
+        let mut base_pfs_scripts: Vec<(String, AstSource)> = Vec::new();
         let mut superseded = 0usize;
 
         for (idx, pfs_path) in pfs_files.iter().enumerate() {
@@ -91,6 +102,14 @@ impl EngineScanner for ArtemisScanner {
                     for entry in idx.entries {
                         let norm = entry.name.replace('\\', "/").to_ascii_lowercase();
                         if is_artemis_script_entry(&norm) {
+                            let src = AstSource::Pfs {
+                                archive_path: pfs_path.clone(),
+                                xor_key: idx.xor_key,
+                                entry,
+                            };
+                            if source_id == 1 {
+                                base_pfs_scripts.push((norm.clone(), src.clone()));
+                            }
                             let base = norm.rsplit('/').next().unwrap_or(&norm).to_owned();
                             if let Some((old_src, old_vpath)) = basename_to_vpath.get(&base) {
                                 if *old_src != source_id && *old_vpath != norm {
@@ -99,17 +118,7 @@ impl EngineScanner for ArtemisScanner {
                                 }
                             }
                             basename_to_vpath.insert(base, (source_id, norm.clone()));
-                            scripts.insert(
-                                norm,
-                                (
-                                    source_id,
-                                    AstSource::Pfs {
-                                        archive_path: pfs_path.clone(),
-                                        xor_key: idx.xor_key,
-                                        entry,
-                                    },
-                                ),
-                            );
+                            scripts.insert(norm, (source_id, src));
                             script_count += 1;
                         }
                     }
@@ -128,8 +137,79 @@ impl EngineScanner for ArtemisScanner {
             }
         }
 
+        // Also check top-level `.xp3` fan-translation patch sidecars (ascending priority so
+        // Simplified Chinese / primary patches supersede Traditional Chinese and base `.pfs`).
+        let mut readable_xp3_scripts = 0usize;
+        let mut unreadable_xp3_patches: Vec<String> = Vec::new();
+        let xp3_source_base = pfs_files.len() + 10;
+        for (idx, xp3_path) in xp3_files.iter().enumerate() {
+            let source_id = xp3_source_base + idx;
+            let fname = xp3_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_owned();
+            let fname_lower = fname.to_ascii_lowercase();
+
+            match read_xp3_index(xp3_path) {
+                Ok(Xp3IndexResult::Entries(entries)) => {
+                    let mut script_count = 0usize;
+                    let mut enc_skipped = 0usize;
+                    for entry in entries {
+                        let norm = entry
+                            .name
+                            .replace('\\', "/")
+                            .trim_start_matches("./")
+                            .to_ascii_lowercase();
+                        if !is_artemis_script_entry(&norm) {
+                            continue;
+                        }
+                        if entry.encrypted {
+                            enc_skipped += 1;
+                            continue;
+                        }
+                        let base = norm.rsplit('/').next().unwrap_or(&norm).to_owned();
+                        if let Some((old_src, old_vpath)) = basename_to_vpath.get(&base) {
+                            if *old_src != source_id && *old_vpath != norm {
+                                scripts.remove(old_vpath);
+                                superseded += 1;
+                            }
+                        }
+                        if let Some((old_src, _)) = scripts.get(&norm) {
+                            if *old_src != source_id {
+                                superseded += 1;
+                            }
+                        }
+                        basename_to_vpath.insert(base, (source_id, norm.clone()));
+                        scripts.insert(
+                            norm,
+                            (
+                                source_id,
+                                AstSource::Xp3 {
+                                    archive_path: xp3_path.clone(),
+                                    entry,
+                                },
+                            ),
+                        );
+                        script_count += 1;
+                    }
+                    if script_count > 0 {
+                        readable_xp3_scripts += script_count;
+                        notes.push(format!("{fname} (xp3): {script_count} scenario scripts"));
+                    } else if enc_skipped > 0 && !is_media_only_xp3_name(&fname_lower) {
+                        unreadable_xp3_patches.push(fname);
+                    }
+                }
+                Ok(Xp3IndexResult::EncryptedIndex) | Err(_) => {
+                    if !is_media_only_xp3_name(&fname_lower) {
+                        unreadable_xp3_patches.push(fname);
+                    }
+                }
+            }
+        }
+
         // Also check loose `.ast` files (highest priority)
-        let loose_source_id = pfs_files.len() + 100;
+        let loose_source_id = xp3_source_base + xp3_files.len() + 100;
         for entry in WalkDir::new(game_dir)
             .max_depth(3)
             .into_iter()
@@ -166,17 +246,21 @@ impl EngineScanner for ArtemisScanner {
                 "Patch overlay deduplicated {superseded} superseded Artemis scripts"
             ));
         }
+        if readable_xp3_scripts == 0 && !unreadable_xp3_patches.is_empty() {
+            for fname in &unreadable_xp3_patches {
+                notes.push(format!(
+                    "{fname}: encrypted/unreadable XP3 patch sidecar skipped; counting base .pfs scripts"
+                ));
+            }
+        }
 
-        let mut counter = TextCounter::new();
+        let mut buckets = ArtemisLangBuckets::default();
         let mut files_scanned = 0usize;
         let mut open_files: BTreeMap<PathBuf, File> = BTreeMap::new();
 
-        for (vpath, (_, src)) in &scripts {
-            let bytes = match src {
-                AstSource::Loose(p) => match std::fs::read(p) {
-                    Ok(b) => b,
-                    Err(_) => continue,
-                },
+        let read_source = |src: &AstSource, open_files: &mut BTreeMap<PathBuf, File>| -> Option<Vec<u8>> {
+            match src {
+                AstSource::Loose(p) => std::fs::read(p).ok(),
                 AstSource::Pfs {
                     archive_path,
                     xor_key,
@@ -184,29 +268,43 @@ impl EngineScanner for ArtemisScanner {
                 } => {
                     let f = match open_files.entry(archive_path.clone()) {
                         std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
-                        std::collections::btree_map::Entry::Vacant(v) => match File::open(archive_path)
-                        {
-                            Ok(file) => v.insert(file),
-                            Err(_) => continue,
-                        },
+                        std::collections::btree_map::Entry::Vacant(v) => {
+                            v.insert(File::open(archive_path).ok()?)
+                        }
                     };
-                    match read_pfs_entry_bytes(f, entry, *xor_key) {
-                        Ok(b) => b,
-                        Err(_) => continue,
-                    }
+                    read_pfs_entry_bytes(f, entry, *xor_key).ok()
                 }
-            };
+                AstSource::Xp3 {
+                    archive_path,
+                    entry,
+                } => {
+                    let f = match open_files.entry(archive_path.clone()) {
+                        std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(v) => {
+                            v.insert(File::open(archive_path).ok()?)
+                        }
+                    };
+                    read_xp3_entry_bytes(f, entry).ok()
+                }
+            }
+        };
 
+        for (vpath, (_, src)) in &scripts {
+            let Some(bytes) = read_source(src, &mut open_files) else {
+                continue;
+            };
             let text = decode_bytes(&bytes, EncodingHint::Auto);
             if vpath.ends_with(".ast") {
-                extract_ast_dialogue(&text, &mut counter);
+                extract_ast_dialogue(&text, &mut buckets.default_counter);
             } else {
-                extract_artemis_txt_dialogue(&text, &mut counter);
+                extract_artemis_txt_into(&text, &mut buckets);
             }
             files_scanned += 1;
         }
 
-        let status = if counter.total_chars_no_punct > 0 {
+        let (primary_counter, embedded_jp) = buckets.finish();
+
+        let status = if primary_counter.total_chars_no_punct > 0 {
             ScanStatus::Supported
         } else if !pfs_files.is_empty() {
             ScanStatus::EncryptedUnsupported
@@ -214,17 +312,41 @@ impl EngineScanner for ArtemisScanner {
             ScanStatus::Unknown
         };
 
-        Ok(ScanResult::from_counter(
+        let mut res = ScanResult::from_counter(
             game_dir,
             self.id(),
             self.display_name(),
             status,
             files_scanned,
             0,
-            &counter,
+            &primary_counter,
             opts,
             notes,
-        ))
+        );
+
+        if let Some((jp_counter, jp_label)) = embedded_jp {
+            crate::apply_base_jp_companion(&mut res, &jp_counter, jp_label);
+        } else if res.detected_language == DetectedLanguage::Chinese
+            && superseded > 0
+            && !base_pfs_scripts.is_empty()
+        {
+            let mut base_buckets = ArtemisLangBuckets::default();
+            for (vpath, src) in &base_pfs_scripts {
+                let Some(bytes) = read_source(src, &mut open_files) else {
+                    continue;
+                };
+                let text = decode_bytes(&bytes, EncodingHint::Auto);
+                if vpath.ends_with(".ast") {
+                    extract_ast_dialogue(&text, &mut base_buckets.default_counter);
+                } else {
+                    extract_artemis_txt_into(&text, &mut base_buckets);
+                }
+            }
+            let (base_counter, _) = base_buckets.finish();
+            crate::apply_base_jp_companion(&mut res, &base_counter, "base .pfs");
+        }
+
+        Ok(res)
     }
 }
 
@@ -247,24 +369,244 @@ fn is_artemis_script_entry(norm: &str) -> bool {
     false
 }
 
-/// Parse Artemis KAG-style `scenario/*.txt` scripts (stripping `//` comments, `*labels`,
-/// `#speaker` lines, and `[tag ...]` commands while keeping `[ruby]` base text).
-pub fn extract_artemis_txt_dialogue(src: &str, counter: &mut TextCounter) {
-    let mut cleaned_script = String::with_capacity(src.len());
+/// Per-language accumulators for Artemis scripts (handling `[lang ja]` / `[lang cn]` / `[lang en]`
+/// blocks without double- or triple-counting duplicate language slots).
+#[derive(Default)]
+struct ArtemisLangBuckets {
+    default_counter: TextCounter,
+    lang_buckets: BTreeMap<String, TextCounter>,
+}
+
+impl ArtemisLangBuckets {
+    fn choose_primary_key(&self) -> Option<String> {
+        // Prefer a genuine Chinese bucket (`cn` before `zh_tw`) over Japanese,
+        // ignoring untranslated `[lang cn]` placeholders that actually contain Japanese text.
+        for cn_key in ["cn", "zh_tw"] {
+            if self.lang_buckets.get(cn_key).is_some_and(|c| {
+                c.total_chars_no_punct > 0 && c.detected_language() == DetectedLanguage::Chinese
+            }) {
+                return Some(cn_key.to_owned());
+            }
+        }
+        // No translated Chinese bucket: prefer `jp`, then `en`, then largest non-empty bucket.
+        for key in ["jp", "en"] {
+            if self
+                .lang_buckets
+                .get(key)
+                .is_some_and(|c| c.total_chars_no_punct > 0)
+            {
+                return Some(key.to_owned());
+            }
+        }
+        self.lang_buckets
+            .iter()
+            .filter(|(_, c)| c.total_chars_no_punct > 0)
+            .max_by_key(|(_, c)| c.total_chars_no_punct)
+            .map(|(k, _)| k.clone())
+    }
+
+    fn finish(mut self) -> (TextCounter, Option<(TextCounter, &'static str)>) {
+        self.lang_buckets
+            .retain(|_, c| c.total_chars_no_punct > 0);
+        let Some(primary_key) = self.choose_primary_key() else {
+            return (self.default_counter, None);
+        };
+        let primary = self.lang_buckets.remove(&primary_key).unwrap();
+        let jp_companion = if primary.detected_language() == DetectedLanguage::Chinese {
+            self.lang_buckets
+                .remove("jp")
+                .filter(|c| c.detected_language() == DetectedLanguage::Japanese)
+                .map(|c| (c, "embedded [lang ja]"))
+        } else {
+            None
+        };
+        (primary, jp_companion)
+    }
+}
+
+/// Strip `//` comments outside double quotes, line by line, preserving line breaks.
+fn strip_artemis_line_comments(src: &str) -> String {
+    let mut cleaned = String::with_capacity(src.len());
     for line in src.lines() {
-        // Strip trailing `// ...` comments
-        let no_comment = match line.find("//") {
+        let bytes = line.as_bytes();
+        let mut in_quote = false;
+        let mut comment_pos = None;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                in_quote = !in_quote;
+                i += 1;
+                continue;
+            }
+            if !in_quote && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                comment_pos = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let slice = match comment_pos {
             Some(pos) => &line[..pos],
             None => line,
         };
-        let t = no_comment.trim();
-        if t.is_empty() {
-            continue;
+        let t = slice.trim();
+        if !t.is_empty() {
+            cleaned.push_str(t);
+            cleaned.push('\n');
         }
-        cleaned_script.push_str(t);
-        cleaned_script.push('\n');
+    }
+    cleaned
+}
+
+fn normalize_artemis_lang_tag(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match lower.as_str() {
+        "ja" | "jp" | "jpn" | "japanese" => "jp".to_owned(),
+        "cn" | "zh" | "chs" | "sc" | "zh_cn" | "zh_hans" | "schinese" => "cn".to_owned(),
+        "cht" | "tc" | "tw" | "zh_tw" | "zh_hant" | "tchinese" => "zh_tw".to_owned(),
+        "en" | "eng" | "english" => "en".to_owned(),
+        _ => lower,
+    }
+}
+
+/// Extract `[lang <code>]...[/lang]` blocks into per-language buckets.
+/// Returns `true` if at least one `[lang ...]` block was found.
+fn extract_artemis_lang_blocks(cleaned: &str, buckets: &mut ArtemisLangBuckets) -> bool {
+    let lower = cleaned.to_ascii_lowercase();
+    if !lower.contains("[lang ") || !lower.contains("[/lang]") {
+        return false;
+    }
+
+    let mut pos = 0usize;
+    let mut found_any = false;
+    while let Some(rel) = lower[pos..].find("[lang ") {
+        let open_start = pos + rel;
+        let Some(open_end_rel) = lower[open_start..].find(']') else {
+            break;
+        };
+        let open_end = open_start + open_end_rel;
+        let raw_tag = cleaned[open_start + "[lang ".len()..open_end].trim();
+        let body_start = open_end + 1;
+        let Some(close_rel) = lower[body_start..].find("[/lang]") else {
+            break;
+        };
+        let body_end = body_start + close_rel;
+        let body = &cleaned[body_start..body_end];
+        let norm_tag = normalize_artemis_lang_tag(raw_tag);
+
+        let stripped = strip_ks_tags(body);
+        let line = clean_dialogue_line(&stripped);
+        if !line.is_empty() {
+            buckets
+                .lang_buckets
+                .entry(norm_tag)
+                .or_default()
+                .push_line(&line);
+        }
+        found_any = true;
+        pos = body_end + "[/lang]".len();
+    }
+    found_any
+}
+
+fn extract_artemis_txt_into(src: &str, buckets: &mut ArtemisLangBuckets) {
+    let cleaned_script = strip_artemis_line_comments(src);
+    if !extract_artemis_lang_blocks(&cleaned_script, buckets) {
+        crate::engines::kirikiri::parse_ks_script(&cleaned_script, &mut buckets.default_counter);
+    }
+}
+
+/// Parse Artemis KAG-style `scenario/*.txt` scripts (stripping `//` comments, `*labels`,
+/// `#speaker` lines, and `[tag ...]` commands while keeping `[ruby]`/`[ルビ]` base text
+/// and deduplicating multilingual `[lang xx]...[/lang]` blocks).
+pub fn extract_artemis_txt_dialogue(src: &str, counter: &mut TextCounter) {
+    let cleaned_script = strip_artemis_line_comments(src);
+    let lower = cleaned_script.to_ascii_lowercase();
+    if lower.contains("[lang ") && lower.contains("[/lang]") {
+        let mut buckets = ArtemisLangBuckets::default();
+        if extract_artemis_lang_blocks(&cleaned_script, &mut buckets) {
+            if let Some(chosen_tag) = buckets.choose_primary_key() {
+                let mut pos = 0usize;
+                while let Some(rel) = lower[pos..].find("[lang ") {
+                    let open_start = pos + rel;
+                    let Some(open_end_rel) = lower[open_start..].find(']') else {
+                        break;
+                    };
+                    let open_end = open_start + open_end_rel;
+                    let norm_tag = normalize_artemis_lang_tag(
+                        cleaned_script[open_start + "[lang ".len()..open_end].trim(),
+                    );
+                    let body_start = open_end + 1;
+                    let Some(close_rel) = lower[body_start..].find("[/lang]") else {
+                        break;
+                    };
+                    let body_end = body_start + close_rel;
+                    if norm_tag == chosen_tag {
+                        let stripped = strip_ks_tags(&cleaned_script[body_start..body_end]);
+                        let line = clean_dialogue_line(&stripped);
+                        if !line.is_empty() {
+                            counter.push_line(&line);
+                        }
+                    }
+                    pos = body_end + "[/lang]".len();
+                }
+            }
+            return;
+        }
     }
     crate::engines::kirikiri::parse_ks_script(&cleaned_script, counter);
+}
+
+/// Returns `true` if `game_dir` contains at least one top-level Artemis `.pfs` (`pf6`/`pf8`) archive.
+pub(crate) fn has_pfs_archives(game_dir: &Path) -> bool {
+    !find_pfs_archives(game_dir).is_empty()
+}
+
+/// Find top-level `.xp3` fan-translation patch sidecars alongside Artemis `.pfs` archives,
+/// sorted in ascending overlay priority (Traditional Chinese lower, Simplified Chinese / primary higher).
+fn find_xp3_patch_archives(game_dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(game_dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(i32, PathBuf)> = Vec::new();
+
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let is_xp3 = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("xp3"));
+        if !is_xp3 || !has_xp3_magic(&p) {
+            continue;
+        }
+        let lower = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let prio = if lower.ends_with("_tw.xp3")
+            || lower.ends_with("_cht.xp3")
+            || lower.ends_with("_tc.xp3")
+            || lower.ends_with("_hk.xp3")
+            || lower.contains("cht")
+        {
+            0
+        } else if lower.ends_with("_chs.xp3")
+            || lower.ends_with("_cn.xp3")
+            || lower.ends_with("_sc.xp3")
+            || lower.starts_with("patch")
+        {
+            2
+        } else {
+            1
+        };
+        found.push((prio, p));
+    }
+
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().map(|(_, p)| p).collect()
 }
 
 /// Find top-level `.pfs`, `.pfs.000`, `.pfs.001`, ... archives sorted in overlay order
